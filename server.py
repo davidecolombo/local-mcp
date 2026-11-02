@@ -417,6 +417,21 @@ def _map_ollama_error(model: str, exc: Exception) -> str:
     return f"Ollama call failed: {exc}"
 
 
+class _Reply(str):
+    """Model text that also says whether it stopped at the token limit."""
+    truncated: bool = False
+
+
+def _reply(text: str, truncated: bool) -> str:
+    r = _Reply(text)
+    r.truncated = truncated
+    return r
+
+
+def _was_truncated(text: str) -> bool:
+    return bool(getattr(text, "truncated", False))
+
+
 def _stream_ollama(payload: dict) -> str:
     """One streaming request to Ollama. Raises httpx errors; caller maps them."""
     chunks: list[str] = []
@@ -451,7 +466,7 @@ def _stream_ollama(payload: dict) -> str:
             f"output budget ran out (done_reason={done_reason!r}). Set \"think\": "
             "false in model-config.json (or raise *_num_predict)."
         )
-    return out
+    return _reply(out, done_reason == "length")
 
 
 def _call_ollama_impl(
@@ -616,7 +631,8 @@ def _call_openrouter(
         raise httpx.HTTPError(
             f"OpenRouter returned no choices. Response: {resp.text[:400]}"
         )
-    return choices[0].get("message", {}).get("content") or ""
+    return _reply(choices[0].get("message", {}).get("content") or "",
+                  choices[0].get("finish_reason") == "length")
 
 
 # ---------------------------------------------------------------------------
@@ -769,7 +785,7 @@ def _call_tensorfold_impl(
             "TensorFold/Gemma returned only channel tokens for this prompt (known "
             "model loop). Use the built-in tools for this edit, or switch provider."
         )
-    return _tensorfold_clean(raw)
+    return _reply(_tensorfold_clean(raw), choices[0].get("finish_reason") == "length")
 
 
 def _call_tensorfold(
@@ -819,6 +835,35 @@ def _call_model(
     if PROVIDER == "openrouter":
         return _call_openrouter(model, messages, system, num_ctx, num_predict, temperature)
     return _call_ollama(model, messages, system, num_ctx, num_predict, temperature)
+
+
+def _looks_looped(text: str, probes: int = 4, width: int = 60, times: int = 3) -> bool:
+    """True when the reply ends in a repetition loop: one of `probes` slices of
+    `width` chars from its tail occurs `times` times or more in the reply.
+
+    Greedy decoding that starts repeating never stops before the token limit
+    (measured: a one-line PowerShell snippet request repeated the same wrong
+    command for 2,048 tokens on Gemma 4 12B, at temperature 0, 0.2 and 0.7).
+    Only for prose/snippet replies: real code files (classic ASP) can repeat
+    themselves legitimately.
+    """
+    t = text.rstrip()
+    if len(t) < 600:
+        return False
+    tail = t[-(probes * width * 2):]
+    for i in range(probes):
+        p = tail[i * width * 2: i * width * 2 + width]
+        if len(p) == width and t.count(p) >= times:
+            return True
+    return False
+
+
+def _loop_error(tool: str, text: str) -> str:
+    return (
+        f"[{MODEL}] {tool}: the local model got stuck repeating itself "
+        f"({len(text)} chars, no usable answer). Rephrase more specifically, or "
+        "do this one with the built-in tools."
+    )
 
 
 def _strip_think_tags(text: str) -> str:
@@ -961,7 +1006,8 @@ File analysis assistant. You receive one or more files and an analysis instructi
 Answer in the fewest words that fully address the instruction. No preamble, no
 restating the question, no closing summary, no markdown headings unless asked.
 Do NOT output «file» blocks or code fences unless the instruction asks for code.
-If the answer is a list, return a plain bulleted list and nothing else.
+Answer EVERY point of the instruction, in order. Use plain bullets for lists and
+keep each list to at most 10 short items unless the instruction asks for more.
 """
 
 # Appended to EDIT_SYSTEM only when a Java/Kotlin file is the target (Task-021).
@@ -1190,9 +1236,28 @@ _CHARS_PER_TOKEN = 3
 _PROMPT_OVERHEAD_TOKENS = 512
 
 
+def _count_tokens(text: str) -> int:
+    """Token count of *text*: exact from the TensorFold server, else estimated.
+
+    The 3 chars/token estimate is not conservative for every file: measured on
+    the Gemma 4 tokenizer, classic ASP runs 2.62 chars/token (a 206k-char file
+    is 78.5k tokens, not 68.6k), so estimated prompts overflowed the window.
+    """
+    if PROVIDER == "tensorfold":
+        base = TENSORFOLD_URL.split("/v1/", 1)[0]
+        try:
+            r = httpx.post(f"{base}/tokenize", timeout=60,
+                           json={"prompt": text, "add_special_tokens": False})
+            r.raise_for_status()
+            return int(r.json()["count"])
+        except (httpx.HTTPError, KeyError, ValueError, TypeError):
+            pass  # server unreachable: estimate; the model call reports the error
+    return len(text) // _CHARS_PER_TOKEN
+
+
 def _check_input_size(content: str, ctx_limit: int, label: str) -> str | None:
     """
-    Estimate the token count of *content* and reject if it will not fit as input.
+    Count the tokens of *content* and reject if it will not fit as input.
 
     In Ollama, num_ctx covers prompt PLUS completion. This checks only that the
     input fits; reserving room for the OUTPUT (the regenerated editable files) is
@@ -1202,7 +1267,7 @@ def _check_input_size(content: str, ctx_limit: int, label: str) -> str | None:
     Returns None if acceptable, or a human-readable error string.
     """
     available = ctx_limit - _PROMPT_OVERHEAD_TOKENS
-    estimated_tokens = len(content) // _CHARS_PER_TOKEN
+    estimated_tokens = _count_tokens(content)
     if estimated_tokens > available:
         return (
             f"Error: {label} is too large to send to the model "
@@ -1564,11 +1629,23 @@ _MAPREDUCE_PARTIAL_NUM_PREDICT = 768
 
 
 def _read_model_call(content: str, num_predict: int | None) -> str:
-    return _strip_think_tags(_call_model(
+    raw = _call_model(
         MODEL, [{"role": "user", "content": _maybe_no_think(content)}],
         system=READ_SYSTEM, num_ctx=NUM_CTX, num_predict=num_predict,
         temperature=READ_TEMPERATURE,
-    ))
+    )
+    out = _strip_think_tags(raw)
+    if _looks_looped(out):
+        raise ValueError("the local model got stuck repeating itself")
+    return _reply(out, _was_truncated(raw))
+
+
+def _cut_note(num_predict: int) -> str:
+    """Appended when an answer stopped at its token limit instead of ending."""
+    return (
+        f"\n\n[{MODEL}: answer cut off at the {num_predict}-token limit, so it may "
+        "miss parts of the instruction; ask one narrower question per call]"
+    )
 
 
 def _chunk_by_lines(lf: str, char_budget: int) -> list[str]:
@@ -1587,6 +1664,24 @@ def _chunk_by_lines(lf: str, char_budget: int) -> list[str]:
     return chunks
 
 
+def _chunk_to_fit(lf: str, tok_budget: int) -> list[str]:
+    """Split on lines into chunks of at most tok_budget tokens (counted, not
+    estimated: the char budget comes from this text's own chars/token, and a
+    chunk still over budget is halved again)."""
+    total = max(1, _count_tokens(lf))
+    char_budget = max(500, int(tok_budget * len(lf) / total * 0.95))
+    out: list[str] = []
+    for ch in _chunk_by_lines(lf, char_budget):
+        lines = ch.splitlines(keepends=True)
+        if len(lines) > 1 and _count_tokens(ch) > tok_budget:
+            half = len(lines) // 2
+            out += _chunk_to_fit("".join(lines[:half]), tok_budget)
+            out += _chunk_to_fit("".join(lines[half:]), tok_budget)
+        else:
+            out.append(ch)
+    return out
+
+
 def _read_mapreduce(files_data: list[tuple[str, str]], instruction: str) -> str:
     """Summarize each file/chunk in its own free local call, then synthesize.
 
@@ -1595,40 +1690,51 @@ def _read_mapreduce(files_data: list[tuple[str, str]], instruction: str) -> str:
     file chunked. Returns the final answer text, or an error string.
     """
     available = NUM_CTX - _PROMPT_OVERHEAD_TOKENS
-    map_char_budget = max(
-        1000, (available - _MAPREDUCE_PARTIAL_NUM_PREDICT) * _CHARS_PER_TOKEN
-    )
+    map_tok_budget = max(300, available - _MAPREDUCE_PARTIAL_NUM_PREDICT)
     suffix = f"\n\nInstruction: {instruction}\n\nAnswer for THIS FILE ONLY, concisely."
+    # A part must not speak for the whole file: measured on a 5,281-line ASP
+    # file, every part without the debug block answered "the file has no debug
+    # differences", and the synthesis followed that majority.
+    # The instruction goes before AND after a long part: with it only after a
+    # 59k-token part, Gemma 4 12B listed every function until the token limit
+    # and never reached the instruction's second question (measured).
+    part_prefix = f"Instruction: {instruction}\n\n"
+    part_suffix = (
+        f"\n\nInstruction (again): {instruction}\n\nThis is ONE PART of a larger "
+        "file. Answer for THIS PART ONLY. Answer EVERY point of the instruction, in "
+        "order; keep any list to at most 10 short items so the answer fits. For a "
+        "point this part does not cover, write 'not in this part'; never claim that "
+        "the whole file lacks something."
+    )
     partials: list[str] = []
+
+    def mapped(header: str, content: str) -> str:
+        out = _read_model_call(content, _MAPREDUCE_PARTIAL_NUM_PREDICT)
+        cut = "\n[this partial was cut off at its token limit]" if _was_truncated(out) else ""
+        return f"=== {header} ===\n{out}{cut}"
 
     for path, lf in files_data:
         block = f'«file path="{path}"»\n{lf}\n«/file»'
         try:
-            if len(block) + len(suffix) <= map_char_budget:
-                partials.append(
-                    f"=== {path} ===\n"
-                    + _read_model_call(block + suffix, _MAPREDUCE_PARTIAL_NUM_PREDICT)
-                )
+            if _count_tokens(block + suffix) <= map_tok_budget:
+                partials.append(mapped(path, block + suffix))
                 continue
             skel = _outline_text(path, lf)
-            if skel and len(skel) + len(suffix) <= map_char_budget:
+            if skel and _count_tokens(skel + suffix) + 64 <= map_tok_budget:
                 content = (
                     f'«outline path="{path}"»\n{skel}\n«/outline»'
                     f"\n\nInstruction: {instruction}\n\nThis is a signatures-only "
                     "skeleton (method bodies omitted). Answer for THIS FILE ONLY, concisely."
                 )
-                partials.append(
-                    f"=== {path} (outline) ===\n"
-                    + _read_model_call(content, _MAPREDUCE_PARTIAL_NUM_PREDICT)
-                )
+                partials.append(mapped(f"{path} (outline)", content))
                 continue
-            chunks = _chunk_by_lines(lf, map_char_budget - len(suffix))
+            # 64 tokens cover the «file … part i/n» framing around each chunk.
+            chunks = _chunk_to_fit(
+                lf, map_tok_budget - _count_tokens(part_prefix + part_suffix) - 64)
             for i, ch in enumerate(chunks):
-                content = f'«file path="{path}" part {i+1}/{len(chunks)}»\n{ch}\n«/file»' + suffix
-                partials.append(
-                    f"=== {path} part {i+1}/{len(chunks)} ===\n"
-                    + _read_model_call(content, _MAPREDUCE_PARTIAL_NUM_PREDICT)
-                )
+                content = (part_prefix + f'«file path="{path}" part {i+1}/{len(chunks)}»\n'
+                           f'{ch}\n«/file»' + part_suffix)
+                partials.append(mapped(f"{path} part {i+1}/{len(chunks)}", content))
         except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
             return f"Model call failed during map pass on {path}: {e}"
 
@@ -1638,13 +1744,18 @@ def _read_mapreduce(files_data: list[tuple[str, str]], instruction: str) -> str:
 
     joined = "\n\n".join(partials)
     reduce_msg = (
-        f"These are partial analyses of separate files/chunks:\n\n{joined}"
+        f"These are partial analyses of separate files, or of separate parts of "
+        f"one file:\n\n{joined}"
         f"\n\nInstruction: {instruction}\n\nSynthesize ONE coherent answer to the "
-        "instruction. Do not repeat the per-file headers."
+        "instruction. A fact reported by any part holds for its file; 'not in this "
+        "part' only means that part lacks it, so never let it cancel a fact another "
+        "part reports. If a partial was cut off and no part answers a point, say "
+        "that point could not be determined. Do not repeat the per-file headers."
     )
-    if _check_input_size(reduce_msg, NUM_CTX, "partial summaries") is None:
+    if _check_input_size(reduce_msg, NUM_CTX - READ_NUM_PREDICT, "partial summaries") is None:
         try:
-            return _read_model_call(reduce_msg, READ_NUM_PREDICT)
+            out = _read_model_call(reduce_msg, READ_NUM_PREDICT)
+            return out + _cut_note(READ_NUM_PREDICT) if _was_truncated(out) else out
         except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
             return f"Model call failed during reduce pass: {e}"
     # Too many partials to synthesize in one pass: return them as-is.
@@ -1702,7 +1813,9 @@ def local_read(files: list[str], instruction: str) -> str:
     """Analyze files via the local model; returns analysis text, never modifies
     files. Use for summaries, review, pattern-finding. Output enters Claude's
     context and is capped, so ask a focused question; a broad instruction yields
-    a broad, token-costly answer. NOT for verbatim retrieval (use the built-in
+    a broad, token-costly answer. Ask ONE question per call: a list request plus
+    a second question lets the list use up the answer budget (the reply then
+    ends with a "cut off" note). NOT for verbatim retrieval (use the built-in
     Read). Call sequentially (single GPU).
 
     Args:
@@ -1738,12 +1851,16 @@ def local_read(files: list[str], instruction: str) -> str:
         files_data.append((raw_path, lf))
 
     file_blocks = [f'«file path="{path}"»\n{lf}\n«/file»' for path, lf in files_data]
-    user_msg = "\n\n".join(file_blocks) + f"\n\nInstruction: {instruction}"
+    # Instruction before and after the files: on long inputs the model then
+    # reads them with the question in mind (see _read_mapreduce).
+    user_msg = (f"Instruction: {instruction}\n\n" + "\n\n".join(file_blocks)
+                + f"\n\nInstruction (again): {instruction}")
     user_msg = _maybe_no_think(user_msg)
 
     # When everything fits in one context, a single pass is cheapest. Otherwise
     # map-reduce over free local calls instead of refusing the input. (Task-023)
-    if _check_input_size(user_msg, NUM_CTX, f"{len(files)} file(s)") is not None:
+    # The reply needs room too: the window covers prompt plus answer.
+    if _check_input_size(user_msg, NUM_CTX - READ_NUM_PREDICT, f"{len(files)} file(s)") is not None:
         return _read_mapreduce(files_data, instruction)
 
     try:
@@ -1757,7 +1874,11 @@ def local_read(files: list[str], instruction: str) -> str:
         )
     except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
         return f"[{MODEL}] Model call failed: {e}"
-    return _strip_think_tags(raw)
+    cut = _was_truncated(raw)
+    raw = _strip_think_tags(raw)
+    if _looks_looped(raw):
+        return _loop_error("local_read", raw)
+    return raw + _cut_note(READ_NUM_PREDICT) if cut else raw
 
 
 # ---------------------------------------------------------------------------
@@ -1838,8 +1959,8 @@ def local_edit(
     # in full (context files are never re-emitted). cap num_predict at the
     # context left after the whole input; reject if that is not enough to
     # re-emit the editable files. (Task-006, generalized for context in Task-012)
-    estimated_input = len(user_msg) // _CHARS_PER_TOKEN
-    editable_output_tokens = sum(len(originals[p][0]) for p in files) // _CHARS_PER_TOKEN
+    estimated_input = _count_tokens(user_msg)
+    editable_output_tokens = sum(_count_tokens(originals[p][0]) for p in files)
     edit_num_predict = max(256, (NUM_CTX - _PROMPT_OVERHEAD_TOKENS) - estimated_input)
     if edit_num_predict < editable_output_tokens:
         return (
@@ -2089,7 +2210,8 @@ def local_snippet(prompt: str) -> str:
         )
     except httpx.HTTPError as e:
         return f"[{MODEL}] Model call failed: {e}"
-    return _strip_think_tags(raw)
+    raw = _strip_think_tags(raw)
+    return _loop_error("local_snippet", raw) if _looks_looped(raw) else raw
 
 
 if __name__ == "__main__":
