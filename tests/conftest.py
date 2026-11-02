@@ -12,3 +12,4 @@ import server as s
 def _offline_provider(monkeypatch):
     # With provider "tensorfold", token counts would come from the live server.
     monkeypatch.setattr(s, "PROVIDER", "ollama")
+    s._TOKEN_COUNTS.clear()

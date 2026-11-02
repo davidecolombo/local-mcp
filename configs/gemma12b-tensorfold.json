@@ -4,10 +4,10 @@
   "tensorfold_url": "http://127.0.0.1:8080/v1/chat/completions",
   "num_ctx": 65536,
   "read_num_predict": 1024,
-  "snippet_num_predict": 2048,
+  "snippet_num_predict": 1024,
   "translate_num_predict": 1024,
   "temperature": 0,
   "read_temperature": 0.2,
-  "timeout": 180
+  "timeout": 180,
+  "translate": false
 }
-

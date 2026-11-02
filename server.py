@@ -146,6 +146,11 @@ _CONFIG_DEFAULTS: dict = {
     "read_num_predict": 1024,
     "snippet_num_predict": 1024,
     "translate_num_predict": 512,
+    # Translate non-English instructions to English with the local model first.
+    # Measured on Gemma 4 12B (TensorFold, 36 tasks in Italian): same pass count
+    # with and without it (33/36), 9% slower with it, and it once rewrote a
+    # literal to insert (' carico -> 'carico). The guards read Italian too.
+    "translate": True,
     # Sampling. temperature 0 keeps full-file regeneration deterministic and
     # format-clean; read_temperature adds a little fluency for analysis output.
     # repeat_penalty 1.0 disables the penalty (code legitimately repeats tokens,
@@ -253,6 +258,7 @@ NUM_CTX: int               = _cfg["num_ctx"]
 READ_NUM_PREDICT: int      = _cfg["read_num_predict"]
 SNIPPET_NUM_PREDICT: int   = _cfg["snippet_num_predict"]
 TRANSLATE_NUM_PREDICT: int = _cfg["translate_num_predict"]
+TRANSLATE: bool            = bool(_cfg["translate"])
 TEMPERATURE                = _cfg["temperature"]
 READ_TEMPERATURE           = _cfg["read_temperature"]
 REPEAT_PENALTY             = _cfg["repeat_penalty"]
@@ -296,6 +302,8 @@ SHRINK_RATIO = 0.5
 REMOVAL_KEYWORDS = (
     "delete", "remove", "strip", "drop", "clear", "empty", "shrink",
     "erase", "purge", "discard",
+    # Italian, for instructions that are not translated
+    "elimin", "rimuov", "rimozion", "cancell", "togli", "svuot", "scart",
 )
 
 # Patterns that indicate the caller wants the file echoed verbatim rather than
@@ -305,7 +313,9 @@ REMOVAL_KEYWORDS = (
 _RETRIEVAL_RE = re.compile(
     r"\b(verbatim|word[\s\-]for[\s\-]word|every\s+line"
     r"|full\s+content|entire\s+content|complete\s+content"
-    r"|exact\s+content|in\s+its\s+entirety)\b",
+    r"|exact\s+content|in\s+its\s+entirety"
+    r"|testualmente|parola\s+per\s+parola|riga\s+per\s+riga|integralmente"
+    r"|per\s+intero|contenuto\s+completo|tutto\s+il\s+contenuto)\b",
     re.IGNORECASE,
 )
 
@@ -641,6 +651,19 @@ def _call_openrouter(
 # TensorFold's native server speaks OpenAI /v1/chat/completions on this machine:
 # no API key, one GPU (so calls are queued FIFO like Ollama's), and a few
 # Gemma 4 quirks handled below.
+_TF_CLIENT: httpx.Client | None = None
+
+
+def _tf_post(url: str, json: dict | None = None, timeout: float | None = None) -> httpx.Response:
+    """POST to the TensorFold server over one kept-alive connection. Measured on
+    Windows: a new connection per request costs ~10 ms, a kept one ~1 ms (and a
+    'localhost' URL ~2 s per request, so tensorfold_url should say 127.0.0.1)."""
+    global _TF_CLIENT
+    if _TF_CLIENT is None:
+        _TF_CLIENT = httpx.Client()
+    return _TF_CLIENT.post(url, json=json, timeout=timeout)
+
+
 _TF_EMPTY_THOUGHT_RE = re.compile(r"<\|channel>thought\n?<channel\|>")
 # Gemma 4 writes its channel token where the «file» delimiters belong, e.g.
 #   <|channel>::file path="P"\n ...content... \n<|channel>/file
@@ -661,6 +684,8 @@ _TF_LOOP_STOPS = [
     "<|channel>:\n<|channel>",
     "<|channel>thought\n<|channel>",
     "<channel|><|channel>thought\n<channel|><|channel>",
+    # search/replace loop: the edit opener twice in a row (never in a sane reply)
+    '»\n<|channel>edit path=',
 ]
 _TF_JUNK_RE = re.compile(r"<\|channel>\S*|<channel\|>")
 
@@ -719,10 +744,10 @@ def _call_tensorfold_impl(
     if prefill and not THINK:
         base = TENSORFOLD_URL.split("/v1/", 1)[0]
         try:
-            prompt_ids = httpx.post(f"{base}/tokenize", timeout=TIMEOUT, json={
+            prompt_ids = _tf_post(f"{base}/tokenize", timeout=TIMEOUT, json={
                 "messages": full_messages, "chat_template_kwargs": template_kwargs,
                 "add_generation_prompt": True}).raise_for_status().json()["tokens"]
-            prefill_ids = httpx.post(f"{base}/tokenize", timeout=TIMEOUT, json={
+            prefill_ids = _tf_post(f"{base}/tokenize", timeout=TIMEOUT, json={
                 "prompt": prefill, "add_special_tokens": False}).raise_for_status().json()["tokens"]
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             raise httpx.HTTPError(
@@ -745,7 +770,7 @@ def _call_tensorfold_impl(
         payload.update(TENSORFOLD_EXTRA_BODY)
 
     try:
-        resp = httpx.post(url, json=payload, timeout=TIMEOUT)
+        resp = _tf_post(url, json=payload, timeout=TIMEOUT)
         resp.raise_for_status()
     except httpx.HTTPStatusError as e:
         body = e.response.text[:400]
@@ -785,7 +810,17 @@ def _call_tensorfold_impl(
             "TensorFold/Gemma returned only channel tokens for this prompt (known "
             "model loop). Use the built-in tools for this edit, or switch provider."
         )
-    return _reply(_tensorfold_clean(raw), choices[0].get("finish_reason") == "length")
+    truncated = choices[0].get("finish_reason") == "length"
+    text = _tensorfold_clean(raw)
+    if prefill and not truncated:
+        # The reply ended on its own (not at the token limit) but sometimes
+        # without its closing tag: measured, 2 of 3 correct new files came back
+        # with no «/file» and were thrown away. Close what our opener began.
+        if prefill.startswith("«file") and text.count("«file path=") == 1 and "«/file»" not in text:
+            text = text.rstrip() + "\n«/file»"
+        elif prefill.startswith("«edit") and "«/edit»" not in text:
+            text = text.rstrip() + "\n>>>>>>> REPLACE\n«/edit»"
+    return _reply(text, truncated)
 
 
 def _call_tensorfold(
@@ -938,7 +973,7 @@ def _normalize_instruction(instruction: str) -> str:
     instructions). On translation failure, return the original; better to
     attempt the edit than to hard-fail on a translation glitch.
     """
-    if _is_probably_english(instruction):
+    if not TRANSLATE or _is_probably_english(instruction):
         return instruction
     try:
         translated = _call_model(
@@ -1029,6 +1064,252 @@ def _edit_system_for(paths: list[str]) -> str:
     if any(Path(p).suffix.lower() in _JAVA_EXTS for p in paths):
         return f"{EDIT_SYSTEM}\n{JAVA_RULES}"
     return EDIT_SYSTEM
+
+
+# ---------------------------------------------------------------------------
+# Search/replace edits for larger files
+# ---------------------------------------------------------------------------
+# Regenerating a whole 5-6k-token file is slow and error-prone on a 12B model
+# (measured on classic ASP pages: up to 300 s, timeouts, unrelated lines
+# changed, missing «file» blocks). Above this size the model emits only the
+# changed regions as SEARCH/REPLACE pairs and local-mcp splices them in.
+EDIT_SR_SYSTEM = """\
+Code editing assistant. Output ONLY «edit» blocks, one per change, in this form:
+
+«edit path="/abs/path/File.ext"»
+<<<<<<< SEARCH
+lines copied EXACTLY from the file (same indentation and text)
+=======
+the new lines that replace them
+>>>>>>> REPLACE
+«/edit»
+
+Rules: SEARCH must match exactly one place in the file; keep it short (the
+lines that change, plus a neighbor line only if needed to be unique). Emit one
+pair for EVERY place that changes: a rename needs a pair for each line that
+uses the name, and the same line in two places needs the pair twice. To insert
+a line, SEARCH its neighbor line and repeat that line in REPLACE next to the new
+one. To delete lines, leave REPLACE empty. Change only what the instruction
+asks. No prose, no markdown fences, no other tags.
+
+Example: rename the variable n to count in Foo.java
+
+INPUT:
+«file path="/project/src/Foo.java"»
+class Foo {
+    int n = 0;
+    String name = "foo";
+
+    void inc() { n++; }
+}
+«/file»
+
+OUTPUT:
+«edit path="/project/src/Foo.java"»
+<<<<<<< SEARCH
+    int n = 0;
+=======
+    int count = 0;
+>>>>>>> REPLACE
+<<<<<<< SEARCH
+    void inc() { n++; }
+=======
+    void inc() { count++; }
+>>>>>>> REPLACE
+«/edit»
+"""
+
+# Editable size (tokens) above which TensorFold edits use search/replace, and
+# the reply budget for it (a few pairs; a loop then fails fast). Measured on
+# real ASP pages: at 1.5-3.3k tokens search/replace is 3-4x faster, and the
+# whole-file rewrite of a 3.3k-token page changed two unrelated lines.
+EDIT_SR_MIN_TOKENS = 1500
+_EDIT_SR_NUM_PREDICT = 4096
+
+# Gemma 4 on TensorFold writes its <|channel> token where a delimiter belongs
+# (measured: in place of "=======", ">>>>>>> REPLACE" and "«edit", plus stray
+# "<|channel>xyz" lines between pairs), so pairs are read line by line and a
+# <|channel> line counts as whichever delimiter comes next.
+_SR_MARKER_RE = re.compile(r"^\s*(?:<<<<<<<|=======|>>>>>>>)", re.MULTILINE)
+_SR_OPEN_RE = re.compile(r'^(?:«|<\|channel>)edit path="([^"]+)"»?$')
+
+
+def _parse_sr_blocks(text: str) -> list[tuple[str, str, str]]:
+    """(path, search, replace) for every complete SEARCH/REPLACE pair, in order."""
+    out: list[tuple[str, str, str]] = []
+    path: str | None = None
+    state, search, replace = "idle", [], []
+    for line in text.split("\n"):
+        st = line.strip()
+        opener = _SR_OPEN_RE.match(st)
+        if state == "search":
+            if st.startswith("=======") or st.startswith("<|channel>"):
+                state = "replace"
+            else:
+                search.append(line)
+            continue
+        if state == "replace":
+            if st.startswith("======="):
+                replace = []  # the model restarted its replacement: the last one counts
+                continue
+            if st.startswith("<|channel>") and not replace and not opener:
+                continue  # a garbled divider, not the end: an empty REPLACE would delete
+            if st.startswith((">>>>>>>", "<|channel>", "«/edit»")):
+                out.append((path, "\n".join(search), "\n".join(replace)))
+                state = "idle"
+                if not opener:
+                    continue
+            else:
+                replace.append(line)
+                continue
+        if opener:
+            path = opener.group(1)
+        elif path and (st.startswith("<<<<<<< SEARCH")
+                       or (st.startswith("<|channel>") and st.endswith("SEARCH"))):
+            state, search, replace = "search", [], []
+        # anything else between pairs (stray channel tokens, «/edit») is ignored
+    return out
+
+
+def _reindent(orig_block: list[str], want: list[str], new: list[str]) -> list[str]:
+    """Replacement lines for a match that ignored leading whitespace: lines the
+    model copied keep the original's text; added lines take the indentation of
+    the original line before them."""
+    by_text = {w.strip(): o for w, o in zip(want, orig_block)}
+    out, indent = [], re.match(r"\s*", orig_block[0]).group(0)
+    for ln in new:
+        if ln.strip() in by_text:
+            o = by_text[ln.strip()]
+            indent = re.match(r"\s*", o).group(0)
+            out.append(o)
+        else:
+            out.append(indent + ln.strip() if ln.strip() else "")
+    return out
+
+
+def _apply_sr(content: str, search: str, replace: str, times: int = 1) -> tuple[str | None, str]:
+    """Splice one pair into content. `times` is how often the model emitted this
+    exact pair: a SEARCH found in up to that many places is replaced in all of
+    them (one pair per place), found in more places it is ambiguous. Matching is
+    exact, else ignoring trailing whitespace, else ignoring indentation."""
+    if not search.strip():
+        return None, "empty SEARCH"
+    if _SR_MARKER_RE.search(replace) or _SR_MARKER_RE.search(search):
+        return None, "malformed pair (a delimiter inside SEARCH or REPLACE)"
+    if not replace and 1 <= content.count(search + "\n") <= times:
+        return content.replace(search + "\n", ""), ""  # deleting lines takes their newline
+    n = content.count(search)
+    if 1 <= n <= times:
+        return content.replace(search, replace), ""
+    if n > times:
+        return None, f"SEARCH matches {n} places"
+    lines = content.split("\n")
+    want = search.split("\n")
+    new = replace.split("\n") if replace else []
+    for key in (str.rstrip, str.strip):
+        k = [key(w) for w in want]
+        hits = [i for i in range(len(lines) - len(want) + 1)
+                if [key(x) for x in lines[i:i + len(want)]] == k]
+        if not hits:
+            continue
+        if len(hits) > times:
+            return None, f"SEARCH matches {len(hits)} places"
+        for i in reversed(hits):
+            block = lines[i:i + len(want)]
+            rep = new if key is str.rstrip else _reindent(block, want, new)
+            lines[i:i + len(want)] = rep
+        return "\n".join(lines), ""
+    return None, "SEARCH not found"
+
+
+def _sr_changes(
+    raw: str, originals: dict[str, str], instruction: str = "",
+) -> tuple[dict[str, str] | None, str]:
+    """Apply every pair to the matching original; all or nothing. Identical
+    pairs are applied once, with their count as the number of places allowed.
+    A pair that deletes (empty REPLACE) needs a removal word in the instruction:
+    measured, a garbled delimiter once turned an insert into a deletion."""
+    pairs = _parse_sr_blocks(raw)
+    if not pairs:
+        return None, "no «edit» blocks found"
+    if any(not r.strip() for _, _, r in pairs) and not _instruction_allows_shrink(instruction):
+        return None, "a pair deletes lines but the instruction asks for no removal"
+    by_norm = {_norm_path(p): p for p in originals}
+    out: dict[str, str] = {}
+    for pair in dict.fromkeys(pairs):
+        emitted, search, replace = pair
+        path = by_norm.get(_norm_path(emitted))
+        if path is None and len(originals) == 1:
+            only = next(iter(originals))
+            if Path(emitted.replace("\\", "/")).name.lower() == Path(only).name.lower():
+                path = only
+        if path is None:
+            return None, f"path not in the input allowlist: {emitted}"
+        new, err = _apply_sr(out.get(path, originals[path]), search, replace, pairs.count(pair))
+        if new is None:
+            return None, f"{err} in {Path(path).name}: {_bound(search, 160)!r}"
+        out[path] = new
+    return out, ""
+
+
+_RENAME_RE = re.compile(
+    r"\brename\b(?:\s+(?:the|all|every))?(?:\s+(?:variable|function|method|class|"
+    r"field|property|parameter|constant|sub|column))?\s+[`'\"]?([A-Za-z_]\w*)[`'\"]?"
+    r"(?:\s+\w+){0,3}?\s+(?:to|into|as)\s+[`'\"]?([A-Za-z_]\w*)", re.IGNORECASE)
+
+
+_RENAME_IT_RE = re.compile(
+    r"\brinomin\w*(?:\s+(?:la|il|lo|l'|i|gli|le|tutte\s+le|tutti\s+i))?(?:\s*(?:variabile|"
+    r"funzione|metodo|classe|campo|propriet\w+|parametro|costante|sub|colonna))?\s+"
+    r"[`'\"]?([A-Za-z_]\w*)[`'\"]?(?:\s+\w+){0,3}?\s+(?:in|a|come)\s+[`'\"]?([A-Za-z_]\w*)",
+    re.IGNORECASE)
+
+
+def _rename_leftovers(instruction: str, changes: dict[str, str]) -> str:
+    """For "rename X to Y" ("rinomina X in Y"): the lines where X still appears
+    as a whole word (measured: search/replace renamed only the first of four
+    uses, 3 runs of 3)."""
+    m = _RENAME_RE.search(instruction) or _RENAME_IT_RE.search(instruction)
+    if not m or m.group(1).lower() == m.group(2).lower():
+        return ""
+    word = re.compile(rf"\b{re.escape(m.group(1))}\b")
+    hits = [f"{Path(p).name}:{i}: {ln.strip()[:120]}"
+            for p, text in changes.items()
+            for i, ln in enumerate(text.split("\n"), 1) if word.search(ln)]
+    return "\n".join(hits[:20])
+
+
+def _call_sr_edit(
+    user_msg: str, originals: dict[str, str], num_predict: int, system: str,
+    instruction: str = "",
+) -> tuple[dict[str, str] | None, str]:
+    """One search/replace call, plus one retry that names the failed pair."""
+    first = next(iter(originals))
+    prefill = f'«edit path="{first}"»\n<<<<<<< SEARCH\n'
+    msg, err = user_msg, ""
+    for attempt in range(2):
+        try:
+            raw = _call_model(
+                MODEL, [{"role": "user", "content": msg}], system=system,
+                num_ctx=NUM_CTX, num_predict=num_predict, temperature=TEMPERATURE,
+                prefill=prefill,
+            )
+        except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
+            return None, f"Model call failed: {e}"
+        raw = _strip_think_tags(raw)
+        _log.debug("search/replace output (attempt %d): %s", attempt + 1, _bound(raw))
+        changes, err = _sr_changes(raw, originals, instruction)
+        if changes is not None:
+            left = _rename_leftovers(instruction, changes)
+            if not left:
+                return changes, ""
+            err = f"the old name is still used on these lines:\n{left}"
+            msg = (f"Your previous edit was incomplete: {err}\nEmit one pair for each "
+                   f"of those lines too.\n\n{user_msg}")
+            continue
+        msg = (f"Your previous edit could not be applied: {err}. Copy the SEARCH "
+               f"lines exactly from the file and make each one unique.\n\n{user_msg}")
+    return None, f"Search/replace edit could not be applied after retry: {err}"
 
 
 # ---------------------------------------------------------------------------
@@ -1244,15 +1525,35 @@ def _count_tokens(text: str) -> int:
     is 78.5k tokens, not 68.6k), so estimated prompts overflowed the window.
     """
     if PROVIDER == "tensorfold":
+        key = hash(text)
+        if key in _TOKEN_COUNTS:
+            return _TOKEN_COUNTS[key]
         base = TENSORFOLD_URL.split("/v1/", 1)[0]
         try:
-            r = httpx.post(f"{base}/tokenize", timeout=60,
+            r = _tf_post(f"{base}/tokenize", timeout=60,
                            json={"prompt": text, "add_special_tokens": False})
             r.raise_for_status()
-            return int(r.json()["count"])
+            n = int(r.json()["count"])
         except (httpx.HTTPError, KeyError, ValueError, TypeError):
-            pass  # server unreachable: estimate; the model call reports the error
+            return len(text) // _CHARS_PER_TOKEN  # server unreachable: the model call reports it
+        if len(_TOKEN_COUNTS) >= 256:
+            _TOKEN_COUNTS.clear()
+        _TOKEN_COUNTS[key] = n
+        return n
     return len(text) // _CHARS_PER_TOKEN
+
+
+# Exact counts already asked of the server (one tool call counts the same file
+# body several times: size check, output budget, search/replace threshold).
+_TOKEN_COUNTS: dict[int, int] = {}
+
+
+def _token_bound(text: str, cap: int) -> int:
+    """An upper bound on the tokens of *text* that is exact enough to compare
+    with `cap`: the UTF-8 byte length (a token covers at least one byte) when
+    that is already <= cap, so small texts need no /tokenize round trip."""
+    n = len(text.encode("utf-8"))
+    return n if n <= cap else _count_tokens(text)
 
 
 def _check_input_size(content: str, ctx_limit: int, label: str) -> str | None:
@@ -1267,6 +1568,8 @@ def _check_input_size(content: str, ctx_limit: int, label: str) -> str | None:
     Returns None if acceptable, or a human-readable error string.
     """
     available = ctx_limit - _PROMPT_OVERHEAD_TOKENS
+    if len(content.encode("utf-8")) <= available:
+        return None  # a token covers at least one UTF-8 byte: fits without counting
     estimated_tokens = _count_tokens(content)
     if estimated_tokens > available:
         return (
@@ -1288,6 +1591,21 @@ def _instruction_allows_shrink(instruction: str) -> bool:
 def _check_non_empty(content: str) -> str | None:
     if not content.strip():
         return "empty content (use the built-in tools to remove a file)"
+    return None
+
+
+# Chat-template control tokens (Gemma 4, Qwen/ChatML) never belong in a file.
+_SPECIAL_TOKEN_RE = re.compile(
+    r"<\|channel>|<channel\|>|<\|turn>|<turn\|>|<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>")
+
+
+def _check_special_tokens(new: str, original: str | None) -> str | None:
+    """Reject model control tokens that the original did not contain (measured:
+    a whole-file ASP edit on TensorFold ended in 1,300 lines of
+    '<|channel>video_file_path=...' and was written without this check)."""
+    found = set(_SPECIAL_TOKEN_RE.findall(new)) - set(_SPECIAL_TOKEN_RE.findall(original or ""))
+    if found:
+        return f"model control tokens in the output: {sorted(found)}"
     return None
 
 
@@ -1626,6 +1944,13 @@ def _outline_text(path: str, lf_text: str) -> str | None:
 # Per-file/per-chunk partials are bounded tighter than the final answer; the
 # synthesis is bounded by READ_NUM_PREDICT, the same cap as a single-pass read.
 _MAPREDUCE_PARTIAL_NUM_PREDICT = 768
+# Largest prompt one read call sends (single pass or one part). Long parts both
+# miss the TensorFold prompt cache (a 59.7k-token part was never resumed: 4
+# questions in a row took 43-46 s each) and lose instructions (at 59k tokens a
+# list request ran to the token limit); 28k-token parts fit the cache.
+_READ_PASS_TOKENS = 28000
+# Room kept for the instruction after a part, so cut points never depend on it.
+_READ_INSTRUCTION_RESERVE = 1024
 
 
 def _read_model_call(content: str, num_predict: int | None) -> str:
@@ -1690,17 +2015,16 @@ def _read_mapreduce(files_data: list[tuple[str, str]], instruction: str) -> str:
     file chunked. Returns the final answer text, or an error string.
     """
     available = NUM_CTX - _PROMPT_OVERHEAD_TOKENS
-    map_tok_budget = max(300, available - _MAPREDUCE_PARTIAL_NUM_PREDICT)
+    map_tok_budget = max(300, min(available - _MAPREDUCE_PARTIAL_NUM_PREDICT, _READ_PASS_TOKENS))
     suffix = f"\n\nInstruction: {instruction}\n\nAnswer for THIS FILE ONLY, concisely."
     # A part must not speak for the whole file: measured on a 5,281-line ASP
     # file, every part without the debug block answered "the file has no debug
     # differences", and the synthesis followed that majority.
-    # The instruction goes before AND after a long part: with it only after a
-    # 59k-token part, Gemma 4 12B listed every function until the token limit
-    # and never reached the instruction's second question (measured).
-    part_prefix = f"Instruction: {instruction}\n\n"
+    # The file comes first and the instruction last, and the cut points do not
+    # depend on the instruction, so a second question on the same file resumes
+    # each part from the server's prompt cache.
     part_suffix = (
-        f"\n\nInstruction (again): {instruction}\n\nThis is ONE PART of a larger "
+        f"\n\nInstruction: {instruction}\n\nThis is ONE PART of a larger "
         "file. Answer for THIS PART ONLY. Answer EVERY point of the instruction, in "
         "order; keep any list to at most 10 short items so the answer fits. For a "
         "point this part does not cover, write 'not in this part'; never claim that "
@@ -1729,10 +2053,9 @@ def _read_mapreduce(files_data: list[tuple[str, str]], instruction: str) -> str:
                 partials.append(mapped(f"{path} (outline)", content))
                 continue
             # 64 tokens cover the «file … part i/n» framing around each chunk.
-            chunks = _chunk_to_fit(
-                lf, map_tok_budget - _count_tokens(part_prefix + part_suffix) - 64)
+            chunks = _chunk_to_fit(lf, map_tok_budget - _READ_INSTRUCTION_RESERVE)
             for i, ch in enumerate(chunks):
-                content = (part_prefix + f'«file path="{path}" part {i+1}/{len(chunks)}»\n'
+                content = (f'«file path="{path}" part {i+1}/{len(chunks)}»\n'
                            f'{ch}\n«/file»' + part_suffix)
                 partials.append(mapped(f"{path} part {i+1}/{len(chunks)}", content))
         except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
@@ -1813,14 +2136,13 @@ def local_read(files: list[str], instruction: str) -> str:
     """Analyze files via the local model; returns analysis text, never modifies
     files. Use for summaries, review, pattern-finding. Output enters Claude's
     context and is capped, so ask a focused question; a broad instruction yields
-    a broad, token-costly answer. Ask ONE question per call: a list request plus
-    a second question lets the list use up the answer budget (the reply then
-    ends with a "cut off" note). NOT for verbatim retrieval (use the built-in
-    Read). Call sequentially (single GPU).
+    a broad, token-costly answer. ONE question per call (a list plus a second
+    question gets cut off). NOT for verbatim retrieval (use the built-in Read).
+    Call sequentially (single GPU).
 
     Args:
         files: absolute paths to analyze.
-        instruction: the analysis task (any language; translated server-side).
+        instruction: the analysis task (any language).
     """
     instruction = _normalize_instruction(instruction)
 
@@ -1851,16 +2173,17 @@ def local_read(files: list[str], instruction: str) -> str:
         files_data.append((raw_path, lf))
 
     file_blocks = [f'«file path="{path}"»\n{lf}\n«/file»' for path, lf in files_data]
-    # Instruction before and after the files: on long inputs the model then
-    # reads them with the question in mind (see _read_mapreduce).
-    user_msg = (f"Instruction: {instruction}\n\n" + "\n\n".join(file_blocks)
-                + f"\n\nInstruction (again): {instruction}")
+    # Files first, instruction last: a follow-up question on the same files
+    # then resumes from the server's prompt cache.
+    user_msg = "\n\n".join(file_blocks) + f"\n\nInstruction: {instruction}"
     user_msg = _maybe_no_think(user_msg)
 
-    # When everything fits in one context, a single pass is cheapest. Otherwise
+    # When everything fits in one pass, a single pass is cheapest. Otherwise
     # map-reduce over free local calls instead of refusing the input. (Task-023)
     # The reply needs room too: the window covers prompt plus answer.
-    if _check_input_size(user_msg, NUM_CTX - READ_NUM_PREDICT, f"{len(files)} file(s)") is not None:
+    single_limit = min(NUM_CTX - READ_NUM_PREDICT,
+                       _READ_PASS_TOKENS + _PROMPT_OVERHEAD_TOKENS)
+    if _check_input_size(user_msg, single_limit, f"{len(files)} file(s)") is not None:
         return _read_mapreduce(files_data, instruction)
 
     try:
@@ -1894,7 +2217,8 @@ def local_edit(
 
     Args:
         files: absolute paths to edit in place (cannot create/delete/rename).
-        instruction: the change (any language; translated). Include a removal
+        instruction: the change (any language). Name exact identifiers and
+            text, and list items instead of ranges. Include a removal
             verb (delete/remove/strip/...) for a large size reduction, or the
             shrink guard rejects.
         context_files: optional absolute paths the model may READ for reference
@@ -1959,10 +2283,24 @@ def local_edit(
     # in full (context files are never re-emitted). cap num_predict at the
     # context left after the whole input; reject if that is not enough to
     # re-emit the editable files. (Task-006, generalized for context in Task-012)
-    estimated_input = _count_tokens(user_msg)
-    editable_output_tokens = sum(_count_tokens(originals[p][0]) for p in files)
+    # Byte-length bounds where they decide the same way as an exact count: a
+    # small prompt leaves most of the window anyway, and a body under
+    # EDIT_SR_MIN_TOKENS bytes is under that many tokens.
+    estimated_input = _token_bound(user_msg, NUM_CTX // 4)
+    editable_output_tokens = sum(_token_bound(originals[p][0], EDIT_SR_MIN_TOKENS) for p in files)
     edit_num_predict = max(256, (NUM_CTX - _PROMPT_OVERHEAD_TOKENS) - estimated_input)
-    if edit_num_predict < editable_output_tokens:
+
+    # 3a. Larger files: search/replace pairs instead of whole files (TensorFold).
+    if PROVIDER == "tensorfold" and editable_output_tokens > EDIT_SR_MIN_TOKENS:
+        sr_system = EDIT_SR_SYSTEM + (f"\n{JAVA_RULES}" if _edit_system_for(files) != EDIT_SYSTEM else "")
+        sr_changes, err = _call_sr_edit(
+            user_msg, {p: originals[p][0] for p in files},
+            min(_EDIT_SR_NUM_PREDICT, edit_num_predict), sr_system, instruction,
+        )
+        if sr_changes is None:
+            return f"[{MODEL}] {err}"
+        file_changes_raw = sr_changes
+    elif edit_num_predict < editable_output_tokens:
         return (
             f"Error: {label} too large to regenerate in one pass "
             f"(input ~{estimated_input} tokens leaves room for ~{edit_num_predict} "
@@ -1970,15 +2308,15 @@ def local_edit(
             f"within num_ctx={NUM_CTX}). Use the built-in Edit tool, or pass fewer "
             "context files."
         )
-
-    # 3. Call model (with one automatic retry on parse failure). Java/Kotlin
-    #    targets get the Java rules appended to the system prompt. (Task-021)
-    file_changes_raw, err = _call_with_parse_retry(
-        user_msg, files, num_predict=edit_num_predict,
-        system=_edit_system_for(files),
-    )
-    if file_changes_raw is None:
-        return f"[{MODEL}] {err}"
+    else:
+        # 3. Call model (with one automatic retry on parse failure). Java/Kotlin
+        #    targets get the Java rules appended to the system prompt. (Task-021)
+        file_changes_raw, err = _call_with_parse_retry(
+            user_msg, files, num_predict=edit_num_predict,
+            system=_edit_system_for(files),
+        )
+        if file_changes_raw is None:
+            return f"[{MODEL}] {err}"
 
     # 4. Resolve emitted paths against the allowlist (Windows-aware normalize)
     file_changes: dict[str, str] = {}
@@ -2022,6 +2360,7 @@ def local_edit(
         ext = Path(path).suffix
         for check in (
             _check_non_empty(new_content),
+            _check_special_tokens(new_content, original_lf),
             _check_truncation_markers(new_content, original_lf),
             _check_shrink(new_content, original_lf, instruction),
             _check_bracket_delta(new_content, original_lf, ext),
@@ -2096,7 +2435,9 @@ def local_write(
 
     Args:
         path: absolute path to create.
-        instruction: concise spec (any language; translated server-side).
+        instruction: concise spec (any language). Name exact identifiers and
+            text, and list items instead of ranges ("big1/, big2/", not
+            "big1-big4").
         context_files: optional absolute paths the model may READ for reference
             (an interface to implement, a sibling to match) but must NOT write,
             without those files entering Claude's context.
@@ -2154,6 +2495,7 @@ def local_write(
     failures: list[str] = []
     for check in (
         _check_non_empty(content),
+        _check_special_tokens(content, None),
         _check_truncation_markers(content, None),
         _check_bracket_delta(content, None, target.suffix),
         _check_parses(content, target.suffix),
@@ -2185,12 +2527,13 @@ def local_write(
 # ---------------------------------------------------------------------------
 @mcp.tool()
 def local_snippet(prompt: str) -> str:
-    """Fallback for short text with no file destination (regex, SQL, one-liners).
+    """Fallback for short text with no file destination (regex, SQL, a single
+    expression). Not for multi-command shell pipelines: the model loops.
     Output enters Claude's context, so prefer local_edit/local_write when the
     result lands in a file. Call sequentially (single GPU).
 
     Args:
-        prompt: the task (any language; translated server-side).
+        prompt: the task (any language).
     """
     prompt = _normalize_instruction(prompt)
     snippet_system = (
