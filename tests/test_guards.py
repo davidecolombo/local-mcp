@@ -223,5 +223,35 @@ def test_java_clean_edit_passes():
     assert s._check_java(new, "package com.ex;\npublic class Foo {}\n", root + r"\Foo.java", "add x") == []
 
 
+# --------------------------------------------------------------------------- #
+# TensorFold provider: Gemma 4 channel-token leaks are mapped back to «file»
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("closer", ["<|channel>/file", "<|channel>:file", "<|channel>", "/file", "«/file»"])
+def test_tensorfold_clean_single_block_closers(closer):
+    raw = f'<|channel>::file path="{F}"\nline1\nline2\n{closer}'
+    assert s._parse_file_blocks(s._tensorfold_clean(raw)) == {F: "line1\nline2"}
+
+
+def test_tensorfold_clean_slash_opener_and_two_blocks():
+    raw = ('<|channel>/file path="a.py"\nA\n«file path="b.py"»\nB\n<|channel>')
+    assert s._parse_file_blocks(s._tensorfold_clean(raw)) == {"a.py": "A", "b.py": "B"}
+
+
+def test_tensorfold_clean_leaves_wellformed_output_alone():
+    raw = f'«file path="{F}"»\nbody\n«/file»'
+    assert s._tensorfold_clean(raw) == raw
+
+
+def test_tensorfold_clean_drops_empty_thought_blocks():
+    assert s._tensorfold_clean("<|channel>thought\n<channel|>hello") == "hello"
+
+
+def test_tensorfold_clean_keeps_delimiter_text_inside_a_body():
+    # a body that quotes «file path=...» mid-line must not be split into blocks
+    body = "raw = '«file path=\"x\"»'"
+    raw = f'<|channel>::file path="{F}"\n{body}\n<|channel>'
+    assert s._parse_file_blocks(s._tensorfold_clean(raw)).get(F) == body
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

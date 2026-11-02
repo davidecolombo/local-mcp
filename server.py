@@ -119,9 +119,15 @@ if os.environ.get("LOCAL_MCP_DEBUG", "").strip().lower() in ("1", "true", "yes",
 # See configs/ for ready-to-use templates.
 # ---------------------------------------------------------------------------
 _CONFIG_DEFAULTS: dict = {
-    # Provider: "ollama" (default, local) or "openrouter" (remote, OpenAI-compat).
+    # Provider: "ollama" (default, local), "tensorfold" (local TensorFold native
+    # server, OpenAI-compat) or "openrouter" (remote, OpenAI-compat).
     "provider": "ollama",
     "model": "gemma4:e4b",
+    # TensorFold-specific (ignored unless provider="tensorfold"). Start the server
+    # first, e.g. D:\github\TensorFold\scripts\start-gemma12b.ps1 (model name gemma12b).
+    # Keep num_ctx equal to the server's --context.
+    "tensorfold_url": "http://127.0.0.1:8080/v1/chat/completions",
+    "tensorfold_extra_body": {},
     # Ollama-specific
     "ollama_url": "http://localhost:11434/api/chat",
     # OpenRouter-specific (ignored when provider="ollama")
@@ -237,6 +243,8 @@ if str(_cfg.get("log_level", "")).upper() == "DEBUG":
 PROVIDER: str              = _cfg["provider"]
 MODEL: str                 = _cfg["model"]
 OLLAMA_URL: str            = _cfg["ollama_url"]
+TENSORFOLD_URL: str        = _cfg["tensorfold_url"]
+TENSORFOLD_EXTRA_BODY: dict = _cfg["tensorfold_extra_body"]
 OPENROUTER_URL: str        = _cfg["openrouter_url"]
 OPENROUTER_REFERER: str    = _cfg["openrouter_referer"]
 OPENROUTER_TITLE: str      = _cfg["openrouter_title"]
@@ -611,6 +619,188 @@ def _call_openrouter(
     return choices[0].get("message", {}).get("content") or ""
 
 
+# ---------------------------------------------------------------------------
+# TensorFold client (provider="tensorfold")
+# ---------------------------------------------------------------------------
+# TensorFold's native server speaks OpenAI /v1/chat/completions on this machine:
+# no API key, one GPU (so calls are queued FIFO like Ollama's), and a few
+# Gemma 4 quirks handled below.
+_TF_EMPTY_THOUGHT_RE = re.compile(r"<\|channel>thought\n?<channel\|>")
+# Gemma 4 writes its channel token where the «file» delimiters belong, e.g.
+#   <|channel>::file path="P"\n ...content... \n<|channel>/file
+# or, with several files, an opener right after the previous body and a bare
+# <|channel> at the end (measured on TensorFold, gemma-4-12B MLX 4-bit: greedy
+# edit calls do this every time; its first-token distribution puts the channel
+# token at 23-100 % on these prompts). Rebuild proper «file» blocks from the
+# openers so the strict parser sees what it expects.
+# Openers only count at the start of a line, so a file whose own text contains
+# «file path=...» strings (e.g. local-mcp's tests) is not split.
+_TF_OPEN_RE = re.compile(r'^(?:«|<\|channel>[:/]*)file path="([^"]+)"»?\n?', re.MULTILINE)
+# Closers seen: «/file», <|channel>, <|channel>/file, <|channel>:file, and a bare
+# /file line (the channel token itself was not printed).
+_TF_CLOSE_RE = re.compile(r"(?:(?:\s*(?:«/file»|<\|channel>[:/\w»]{0,10}))+|\n[:/]+file»?)\s*$")
+# The same token can also loop forever (after a correct body, or from the first
+# token). Greedy decoding never leaves such a loop, so stop at the second repeat.
+_TF_LOOP_STOPS = [
+    "<|channel>:\n<|channel>",
+    "<|channel>thought\n<|channel>",
+    "<channel|><|channel>thought\n<channel|><|channel>",
+]
+_TF_JUNK_RE = re.compile(r"<\|channel>\S*|<channel\|>")
+
+
+def _tensorfold_degenerate(text: str) -> bool:
+    """True when nothing is left of a reply once channel tokens are removed."""
+    return not _TF_JUNK_RE.sub("", text).strip(" \n:/")
+
+
+def _tensorfold_clean(text: str) -> str:
+    """Undo Gemma 4 channel-token leaks in a TensorFold reply."""
+    text = _TF_EMPTY_THOUGHT_RE.sub("", text)
+    if "<|channel>" not in text:
+        return text
+    opens = list(_TF_OPEN_RE.finditer(text))
+    if not opens:
+        return text
+    parts = []
+    for i, m in enumerate(opens):
+        end = opens[i + 1].start() if i + 1 < len(opens) else len(text)
+        body = _TF_CLOSE_RE.sub("", text[m.end():end]).strip("\n")
+        parts.append(f'«file path="{m.group(1)}"»\n{body}\n«/file»')
+    return "\n".join(parts)
+
+
+def _call_tensorfold_impl(
+    model: str,
+    messages: list[dict],
+    system: str | None,
+    num_predict: int | None,
+    temperature: float | None,
+    prefill: str | None = None,
+) -> str:
+    """One non-streaming request to the TensorFold server (runs in the executor).
+
+    With `prefill`, the reply is forced to start with that text: the chat is
+    rendered to token ids by the server's own template (/tokenize), the prefill's
+    ids are appended, and /v1/completions continues from there. This is how
+    «file» replies avoid Gemma 4's <|channel> first token (measured: the plain
+    chat call returned nothing, the prefilled one the correct file).
+    """
+    full_messages: list[dict] = []
+    if system:
+        full_messages.append({"role": "system", "content": system})
+    full_messages.extend(messages)
+    template_kwargs = {"enable_thinking": bool(THINK)}
+    payload: dict = {
+        "model": model,
+        "messages": full_messages,
+        "stream": False,
+        # Same intent as Ollama's think flag: spend the budget on the answer.
+        "chat_template_kwargs": template_kwargs,
+        "stop": _TF_LOOP_STOPS,
+    }
+    url = TENSORFOLD_URL
+    if prefill and not THINK:
+        base = TENSORFOLD_URL.split("/v1/", 1)[0]
+        try:
+            prompt_ids = httpx.post(f"{base}/tokenize", timeout=TIMEOUT, json={
+                "messages": full_messages, "chat_template_kwargs": template_kwargs,
+                "add_generation_prompt": True}).raise_for_status().json()["tokens"]
+            prefill_ids = httpx.post(f"{base}/tokenize", timeout=TIMEOUT, json={
+                "prompt": prefill, "add_special_tokens": False}).raise_for_status().json()["tokens"]
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            raise httpx.HTTPError(
+                f"TensorFold is not reachable at {base} ({e}). Start it first "
+                "(D:\\github\\TensorFold\\scripts\\start-gemma12b.ps1)."
+            ) from e
+        payload = {"model": model, "prompt": prompt_ids + prefill_ids,
+                   "stream": False, "stop": _TF_LOOP_STOPS}
+        url = f"{base}/v1/completions"
+    else:
+        prefill = None
+    if num_predict is not None:
+        payload["max_tokens"] = num_predict
+    if temperature is not None:
+        payload["temperature"] = temperature
+    for key, value in (("top_p", TOP_P), ("top_k", TOP_K), ("seed", SEED)):
+        if value is not None:
+            payload[key] = value
+    if TENSORFOLD_EXTRA_BODY:
+        payload.update(TENSORFOLD_EXTRA_BODY)
+
+    try:
+        resp = httpx.post(url, json=payload, timeout=TIMEOUT)
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        body = e.response.text[:400]
+        hint = ""
+        if e.response.status_code == 400 and "context" in body.lower():
+            hint = f" The prompt does not fit the server's --context (num_ctx={NUM_CTX})."
+        elif e.response.status_code == 404:
+            hint = f" Is the model name '{model}' the server's --name?"
+        raise httpx.HTTPError(
+            f"TensorFold returned {e.response.status_code}: {body}{hint}"
+        ) from e
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        raise httpx.HTTPError(
+            f"TensorFold is not reachable at {TENSORFOLD_URL} ({e}). Start it first "
+            "(D:\\github\\TensorFold\\scripts\\start-gemma12b.ps1), or fix "
+            "'tensorfold_url' in model-config.json."
+        ) from e
+
+    try:
+        data = resp.json()
+    except Exception as e:
+        raise httpx.HTTPError(f"TensorFold response is not valid JSON: {e}") from e
+    choices = data.get("choices") or []
+    if not choices:
+        raise httpx.HTTPError(f"TensorFold returned no choices. Response: {resp.text[:400]}")
+    if prefill:
+        raw = prefill + (choices[0].get("text") or "")
+        # The completions route prints end tokens as text; the chat route drops them.
+        raw = re.sub(r"(?:<turn\|>|<eos>)\s*$", "", raw)
+    else:
+        raw = choices[0].get("message", {}).get("content") or ""
+    # A reply that is only channel tokens is a greedy loop from the first token.
+    # Neither sampling (0.7) nor thinking on got out of it (measured), so fail
+    # fast with a clear message instead of retrying into a 3-5 minute timeout.
+    if _tensorfold_degenerate(raw):
+        raise httpx.HTTPError(
+            "TensorFold/Gemma returned only channel tokens for this prompt (known "
+            "model loop). Use the built-in tools for this edit, or switch provider."
+        )
+    return _tensorfold_clean(raw)
+
+
+def _call_tensorfold(
+    model: str,
+    messages: list[dict],
+    system: str | None = None,
+    num_ctx: int | None = None,       # accepted but ignored; the server's --context decides
+    num_predict: int | None = None,
+    temperature: float | None = None,
+    prefill: str | None = None,
+) -> str:
+    """Queue a TensorFold call FIFO behind the single-worker executor.
+
+    Same semantics as _call_ollama: QUEUE_TIMEOUT bounds only the wait to start.
+    """
+    started = threading.Event()
+
+    def _job() -> str:
+        started.set()
+        return _call_tensorfold_impl(model, messages, system, num_predict, temperature, prefill)
+
+    future = _OLLAMA_EXECUTOR.submit(_job)
+    if not started.wait(timeout=QUEUE_TIMEOUT):
+        future.cancel()
+        raise httpx.HTTPError(
+            f"TensorFold busy: still queued after {QUEUE_TIMEOUT} s behind other "
+            "local-model calls. Try again shortly."
+        )
+    return future.result()
+
+
 def _call_model(
     model: str,
     messages: list[dict],
@@ -618,8 +808,14 @@ def _call_model(
     num_ctx: int | None = None,
     num_predict: int | None = None,
     temperature: float | None = None,
+    prefill: str | None = None,
 ) -> str:
-    """Dispatch to the configured provider (Ollama or OpenRouter)."""
+    """Dispatch to the configured provider (Ollama, TensorFold or OpenRouter).
+
+    `prefill` (the expected start of the reply) is used only by TensorFold.
+    """
+    if PROVIDER == "tensorfold":
+        return _call_tensorfold(model, messages, system, num_ctx, num_predict, temperature, prefill)
     if PROVIDER == "openrouter":
         return _call_openrouter(model, messages, system, num_ctx, num_predict, temperature)
     return _call_ollama(model, messages, system, num_ctx, num_predict, temperature)
@@ -834,10 +1030,14 @@ def _call_with_parse_retry(
     Returns (changes, error). On success, error is ''. On failure, changes is
     None and error is a human-readable diagnostic.
     """
+    # The reply must start with the first target's «file» opener (an edit may
+    # re-emit an unchanged file; the guards and the diff treat that as no change).
+    prefill = f'«file path="{fallback_files[0]}"»\n' if fallback_files else None
     try:
         raw = _call_model(
             MODEL, [{"role": "user", "content": first_msg}], system=system,
             num_ctx=NUM_CTX, num_predict=num_predict, temperature=TEMPERATURE,
+            prefill=prefill,
         )
     except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
         return None, f"Model call failed: {e}"
@@ -860,6 +1060,7 @@ def _call_with_parse_retry(
         raw = _call_model(
             MODEL, [{"role": "user", "content": retry_msg}], system=system,
             num_ctx=NUM_CTX, num_predict=num_predict, temperature=TEMPERATURE,
+            prefill=prefill,
         )
     except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
         return None, f"Model call failed on retry: {e}"
@@ -1676,6 +1877,16 @@ def local_edit(
             + "\nNo files were modified."
         )
 
+    # 4b. The «file» parser drops the newline before «/file», so keep the
+    #     original's final-newline state (also lets an unchanged file that the
+    #     model re-emitted count as a no-op below).
+    for path, content in file_changes.items():
+        had_nl = originals[path][0].endswith("\n")
+        if had_nl and content and not content.endswith("\n"):
+            file_changes[path] = content + "\n"
+        elif not had_nl and content.endswith("\n"):
+            file_changes[path] = content.rstrip("\n")
+
     # 5. Identity no-op: silently drop unchanged files
     no_ops: list[str] = []
     for path in list(file_changes.keys()):
@@ -1814,6 +2025,9 @@ def local_write(
             f"[{MODEL}] REJECTED; model wrote to a different path than requested.\n"
             f"  requested: {path}\n  emitted:   {emitted_path}"
         )
+    # The «file» parser drops the newline before «/file»; new files end with one.
+    if content.strip() and not content.endswith("\n"):
+        content += "\n"
 
     # Guards (no original; use absolute bracket balance)
     failures: list[str] = []

@@ -116,6 +116,7 @@ The server reads `model-config.json` at startup. If missing, built-in defaults a
 | `configs/qwen3.5-27b.json` | `qwen3.5:27b` | ollama | Dense 27B, thinking-capable (`think` forced off, `/no_think` applied). `num_ctx` 32768, 240 s timeout for stability under full-parameter compute. |
 | `configs/qwen3-coder-30b.json` | `qwen3-coder:30b` | ollama | MoE 30B (~3B active). 120 s timeout. |
 | `configs/devstral-small-2-24b.json` | `devstral-small-2:24b` | ollama | Mistral code-agent model. 120 s timeout. |
+| `configs/gemma12b-tensorfold.json` | `gemma12b` | tensorfold | Local TensorFold native server (OpenAI-compatible, 127.0.0.1:8080), no API key. Start `scripts\start-gemma12b.ps1` first (default `-Context 65536`); `num_ctx` must equal the server's `--context`. Calls are queued FIFO (`--parallel 1`). Edit/write replies are pre-filled with the first target's `«file path=…»` opener (server `/tokenize` + `/v1/completions` on token ids), because Gemma 4 12B MLX 4-bit otherwise often starts with its `<|channel>` token; remaining channel-token leaks are repaired (`_tensorfold_clean`). |
 | `configs/qwen3-coder-480b-free.json` | `qwen/qwen3-coder:free` | openrouter | Remote free tier; requires `OPENROUTER_API_KEY`. |
 | `configs/nemotron-3-ultra-550b-free.json` | `nvidia/nemotron-3-ultra-550b-a55b:free` | openrouter | Hybrid Transformer-Mamba MoE, 550B total / 55B active, 1M context (ignored, remote decides). Remote free tier; requires `OPENROUTER_API_KEY`. NVIDIA logs free-tier traffic for security/product improvement, don't send confidential data. |
 | `configs/openrouter-free.json` | `openrouter/free` | openrouter | Free-models router; non-deterministic model per call. |
@@ -126,7 +127,8 @@ Copy a template to `model-config.json` to switch models.
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `provider` | `"ollama"` | `"ollama"` or `"openrouter"` |
+| `provider` | `"ollama"` | `"ollama"`, `"tensorfold"` or `"openrouter"` |
+| `tensorfold_url` / `tensorfold_extra_body` | `"http://127.0.0.1:8080/v1/chat/completions"` / `{}` | Only for `provider: "tensorfold"`. `think` is sent as `chat_template_kwargs.enable_thinking`; `top_p`, `top_k`, `seed` are passed when set. |
 | `model` | `"gemma4:e4b"` | Ollama tag or OpenRouter slug |
 | `ollama_url` | `"http://localhost:11434/api/chat"` | Ollama endpoint |
 | `num_ctx` | `32768` | One context window for every Ollama call. Kept constant on purpose: changing it between calls reloads the model (~5 s) and defeats `keep_alive` (Ollama only). |
@@ -203,3 +205,4 @@ It is deliberately minimal: there is no coverage goal and no CI. It exists only 
 ## License
 
 GNU Affero GPL v3. See [LICENSE](LICENSE).
+
