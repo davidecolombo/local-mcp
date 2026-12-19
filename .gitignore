@@ -110,3 +110,6 @@ dmypy.json
 *~
 *.bak
 *.swp
+# benchmark output
+bench/results/
+local-mcp-metrics.jsonl

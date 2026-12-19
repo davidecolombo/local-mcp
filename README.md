@@ -4,7 +4,7 @@ MCP server that delegates file operations to a local Ollama model so Claude only
 
 ## How it works
 
-`local_edit`, `local_write`, `local_read`, and `local_snippet` call a single configured Ollama model. `local_outline` answers structural questions with no model call at all (deterministic parsing). Parallel calls from agents are queued FIFO through a single-worker executor; the GPU processes one request at a time with no contention errors. Deletion and rename are deliberately not tools: they involve no file body, so they save no Claude tokens; use the built-in tools or Bash for those.
+`local_edit`, `local_write` and `local_read` call a single configured Ollama model. `local_outline` answers structural questions with no model call at all (deterministic parsing). Parallel calls from agents are queued FIFO through a single-worker executor; the GPU processes one request at a time with no contention errors. Deletion and rename are deliberately not tools: they involve no file body, so they save no Claude tokens; use the built-in tools or Bash for those.
 
 ## Prerequisites
 
@@ -23,9 +23,12 @@ cp configs\gemma4-12b.json model-config.json
 # 2. Register the server globally (once)
 claude mcp add --scope user local-mcp uv run "C:/Users/user/.claude/local-mcp/server.py"
 
-# 3. Add per-project routing guidance (run in each project root)
-~\.claude\local-mcp\Setup-Project.ps1
+# 3. Install the routing rule in the GLOBAL ~\.claude\CLAUDE.md (once; only the
+#    marked block is replaced, every other rule is left alone; --remove undoes it)
+uv run C:/Users/user/.claude/local-mcp/setup_project.py
 ```
+
+`setup_project.py` is one stdlib-only script for Linux, macOS and Windows (`python setup_project.py`, `--file PATH` to target another file).
 
 Restart Claude Code after step 2 or 3. After any change to `model-config.json`, reconnect the MCP server (`/mcp` or restart the CLI).
 
@@ -38,11 +41,10 @@ Restart Claude Code after step 2 or 3. After any change to `model-config.json`, 
 
 | Tool | When to use |
 |------|-------------|
-| `local_outline(files)` | Get an API skeleton (package, types, annotations, fields, method signatures; no bodies) for `.java`/`.py`. Deterministic, no model call. Use instead of Read/local_read when you need an interface or shape, not implementations. |
+| `local_outline(files)` | Get an API skeleton (package, types, annotations, fields, method signatures; no bodies) for `.java`/`.py`; function names with line numbers for `.sh`, headings for `.md`, key shape for `.json`/`.yaml`. Deterministic, no model call. Use instead of Read/local_read when you need an interface or shape, not implementations. |
 | `local_edit(files, instruction, context_files=None)` | Edit existing files. Best when files are not yet in Claude's context or the change spans many lines/files. |
 | `local_write(path, instruction, context_files=None)` | Create a new file from scratch. Saves tokens only when the instruction is much shorter than the output (stubs, boilerplate, scaffolds). |
 | `local_read(files, instruction)` | Read-only analysis: summarize, review, find patterns. Output flows back to Claude's context. Not for verbatim retrieval (use the built-in Read). Inputs larger than one context window are handled by map-reduce over the free local model instead of being refused. |
-| `local_snippet(prompt)` | Generate a short snippet returned as text. Output costs Claude tokens; use sparingly. |
 
 All instruction strings are translated server-side when non-English, so you can write instructions in any language.
 
@@ -75,7 +77,7 @@ For a multi-class change (e.g. editing a `@Service` that depends on an entity an
 
 ## Token-saving recipes
 
-The largest wins are not new features; they are using the tools in the cheapest order. The single rule behind all of them: **if the result will land in a file, never let its bytes touch Claude's context.** `local_edit` and `local_write` return a one-line summary; `local_read` and `local_snippet` return text Claude pays for. Prefer the former whenever the goal is a file change.
+The largest wins are not new features; they are using the tools in the cheapest order. The single rule behind all of them: **if the result will land in a file, never let its bytes touch Claude's context.** `local_edit` and `local_write` return a one-line summary; `local_read` returns text Claude pays for. Prefer the former whenever the goal is a file change.
 
 **1. Investigate-and-fix in one call, not read-then-edit.** `local_edit` takes an *instruction*, not a diff, so it can diagnose and fix in the same call.
 
@@ -133,11 +135,10 @@ Copy a template to `model-config.json` to switch models.
 | `ollama_url` | `"http://localhost:11434/api/chat"` | Ollama endpoint |
 | `num_ctx` | `32768` | One context window for every Ollama call. Kept constant on purpose: changing it between calls reloads the model (~5 s) and defeats `keep_alive` (Ollama only). |
 | `read_num_predict` | `1024` | Max output tokens for `local_read` (caps what flows back to Claude). |
-| `snippet_num_predict` | `1024` | Max output tokens for `local_snippet`. |
 | `translate_num_predict` | `512` | Max output tokens for the translation pre-pass. |
 | `translate` | `true` | Translate non-English instructions to English first. On Gemma 4 12B it changed no results (33/36 Italian tasks either way), cost 9% time and once altered a literal, so the TensorFold template sets `false`. |
 | `temperature` | `0` | Sampling for edit/write/translate; `0` keeps full-file regeneration deterministic. |
-| `read_temperature` | `0.2` | Sampling for `local_read`/`local_snippet`; a little fluency for prose. |
+| `read_temperature` | `0.2` | Sampling for `local_read`; a little fluency for prose. |
 | `repeat_penalty` | `1.0` | `1.0` disables the penalty (code legitimately repeats tokens). |
 | `top_p` / `top_k` / `seed` / `num_gpu` | `null` | Optional; when null the model's own default applies. |
 | `timeout` | `1200` | Seconds; per-chunk for streaming Ollama, total for OpenRouter. |
