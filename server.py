@@ -20,7 +20,6 @@ Tools (in order of token-efficiency):
   local_edit(files, instruction)   -> modifies existing files in place
   local_write(path, instruction)   -> creates a new file from scratch
   local_read(files, instruction)   -> analyzes files, returns text (map-reduce if large)
-  local_snippet(prompt)            -> returns short text (round-trip; fallback)
 
 Single-model architecture:
   All Ollama-backed tools call one configured model (default gemma4:12b). The
@@ -654,14 +653,29 @@ def _call_openrouter(
 _TF_CLIENT: httpx.Client | None = None
 
 
+_TF_DOWN_SECS = 60.0
+_TF_DOWN_UNTIL = 0.0
+
+
 def _tf_post(url: str, json: dict | None = None, timeout: float | None = None) -> httpx.Response:
     """POST to the TensorFold server over one kept-alive connection. Measured on
     Windows: a new connection per request costs ~10 ms, a kept one ~1 ms (and a
     'localhost' URL ~2 s per request, so tensorfold_url should say 127.0.0.1)."""
-    global _TF_CLIENT
+    global _TF_CLIENT, _TF_DOWN_UNTIL
+    left = _TF_DOWN_UNTIL - time.monotonic()
+    if left > 0:
+        # Fail fast: a backend that just refused or dropped a connection is not
+        # asked again for _TF_DOWN_SECS (a crash restart takes about that long).
+        raise httpx.ConnectError(f"backend marked down for {int(left)} more s (last connection failed)")
     if _TF_CLIENT is None:
         _TF_CLIENT = httpx.Client()
-    return _TF_CLIENT.post(url, json=json, timeout=timeout)
+    try:
+        return _TF_CLIENT.post(url, json=json, timeout=timeout)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as e:
+        _TF_DOWN_UNTIL = time.monotonic() + _TF_DOWN_SECS
+        if isinstance(e, httpx.RemoteProtocolError):
+            raise httpx.ConnectError(f"connection dropped by the backend ({e})") from e
+        raise
 
 
 _TF_EMPTY_THOUGHT_RE = re.compile(r"<\|channel>thought\n?<channel\|>")
@@ -751,8 +765,8 @@ def _call_tensorfold_impl(
                 "prompt": prefill, "add_special_tokens": False}).raise_for_status().json()["tokens"]
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             raise httpx.HTTPError(
-                f"TensorFold is not reachable at {base} ({e}). Start it first "
-                "(D:\\github\\TensorFold\\scripts\\start-gemma12b.ps1)."
+                f"TensorFold is not reachable at {base} ({e}). Start it first; retrying "
+                "is skipped for about a minute: use the built-in tools meanwhile."
             ) from e
         payload = {"model": model, "prompt": prompt_ids + prefill_ids,
                    "stream": False, "stop": _TF_LOOP_STOPS}
@@ -785,8 +799,8 @@ def _call_tensorfold_impl(
     except (httpx.ConnectError, httpx.ConnectTimeout) as e:
         raise httpx.HTTPError(
             f"TensorFold is not reachable at {TENSORFOLD_URL} ({e}). Start it first "
-            "(D:\\github\\TensorFold\\scripts\\start-gemma12b.ps1), or fix "
-            "'tensorfold_url' in model-config.json."
+            "(or fix 'tensorfold_url' in model-config.json). Retrying is skipped "
+            "for about a minute: use the built-in tools meanwhile."
         ) from e
 
     try:
@@ -1145,6 +1159,8 @@ def _parse_sr_blocks(text: str) -> list[tuple[str, str, str]]:
         if state == "search":
             if st.startswith("=======") or st.startswith("<|channel>"):
                 state = "replace"
+            elif st in ("«/file»", "«/edit»"):
+                continue  # stray closer copied into SEARCH (measured: appends at EOF)
             else:
                 search.append(line)
             continue
@@ -1154,7 +1170,7 @@ def _parse_sr_blocks(text: str) -> list[tuple[str, str, str]]:
                 continue
             if st.startswith("<|channel>") and not replace and not opener:
                 continue  # a garbled divider, not the end: an empty REPLACE would delete
-            if st.startswith((">>>>>>>", "<|channel>", "«/edit»")):
+            if st.startswith((">>>>>>>", "<|channel>", "«/edit»", "«/file»")):
                 out.append((path, "\n".join(search), "\n".join(replace)))
                 state = "idle"
                 if not opener:
@@ -1253,7 +1269,7 @@ def _sr_changes(
 
 
 _RENAME_RE = re.compile(
-    r"\brename\b(?:\s+(?:the|all|every))?(?:\s+(?:variable|function|method|class|"
+    r"\brename\b(?:\s+(?:the|all|every))?(?:\s+(?:shell|bash|python|java|javascript|sql|private|public|static|global|local))?(?:\s+(?:variable|function|method|class|"
     r"field|property|parameter|constant|sub|column))?\s+[`'\"]?([A-Za-z_]\w*)[`'\"]?"
     r"(?:\s+\w+){0,3}?\s+(?:to|into|as)\s+[`'\"]?([A-Za-z_]\w*)", re.IGNORECASE)
 
@@ -1792,7 +1808,7 @@ def _check_java(
 # structural questions exactly, and by local_read to feed condensed context to
 # the model instead of full file bodies.
 # ---------------------------------------------------------------------------
-_OUTLINE_EXTS = {".java", ".py"}
+_OUTLINE_EXTS = {".java", ".py", ".sh", ".bash", ".md", ".markdown", ".json", ".yml", ".yaml"}
 
 
 def _ts_text(code: bytes, node) -> str:
@@ -1925,6 +1941,67 @@ def _safe_unparse(node: ast.AST) -> str:
         return ""
 
 
+_SH_FUNC_RE = re.compile(r"^\s*(?:function\s+([A-Za-z_][\w:.-]*)\s*(?:\(\s*\))?|([A-Za-z_][\w:.-]*)\s*\(\s*\))\s*\{?")
+
+
+def _shell_outline(text: str) -> str | None:
+    """Functions (with line numbers) and the leading comment of a shell script."""
+    out: list[str] = []
+    lines = text.split("\n")
+    for ln in lines[:12]:
+        if ln.startswith("#") and not ln.startswith("#!"):
+            out.append(ln.strip())
+            break
+    for i, ln in enumerate(lines, 1):
+        m = _SH_FUNC_RE.match(ln)
+        if m and not ln.lstrip().startswith("#"):
+            out.append(f"L{i} {(m.group(1) or m.group(2))}()")
+    return "\n".join(out) if any(x.startswith("L") for x in out) else None
+
+
+def _markdown_outline(text: str) -> str | None:
+    """Headings with line numbers, skipping fenced code."""
+    out, fence = [], False
+    for i, ln in enumerate(text.split("\n"), 1):
+        if ln.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        elif not fence and re.match(r"#{1,6}\s+\S", ln):
+            out.append(f"L{i} {ln.rstrip()}")
+    return "\n".join(out) if out else None
+
+
+def _json_shape(v, depth: int) -> str:
+    if isinstance(v, dict):
+        if depth <= 0 or not v:
+            return f"object({len(v)} keys)"
+        return "{" + ", ".join(f"{k}: {_json_shape(x, depth - 1)}" for k, x in list(v.items())[:40]) + "}"
+    if isinstance(v, list):
+        return f"array({len(v)})" + (f" of {_json_shape(v[0], depth - 1)}" if v and depth > 0 else "")
+    return type(v).__name__ if v is not None else "null"
+
+
+def _json_outline(text: str) -> str | None:
+    try:
+        return _bound(_json_shape(json.loads(text), 2), 3000)
+    except ValueError:
+        return None
+
+
+def _yaml_outline(text: str) -> str | None:
+    """Top-level keys (with line numbers) and their direct child keys."""
+    out, cur = [], None
+    for i, ln in enumerate(text.split("\n"), 1):
+        m = re.match(r"^([A-Za-z_][\w.-]*):", ln)
+        if m:
+            cur = m.group(1)
+            out.append(f"L{i} {cur}:")
+            continue
+        c = re.match(r"^(  |\t)([A-Za-z_][\w.-]*):", ln)
+        if c and cur and sum(1 for x in out[-30:] if x.startswith("  ")) < 12:
+            out.append(f"    L{i} {c.group(2)}")
+    return "\n".join(out) if out else None
+
+
 def _outline_text(path: str, lf_text: str) -> str | None:
     """Dispatch to a language-specific outliner, or None if unsupported/empty."""
     ext = Path(path).suffix.lower()
@@ -1932,6 +2009,14 @@ def _outline_text(path: str, lf_text: str) -> str | None:
         return _java_outline(lf_text)
     if ext == ".py":
         return _python_outline(lf_text)
+    if ext in (".sh", ".bash"):
+        return _shell_outline(lf_text)
+    if ext in (".md", ".markdown"):
+        return _markdown_outline(lf_text)
+    if ext == ".json":
+        return _json_outline(lf_text)
+    if ext in (".yml", ".yaml"):
+        return _yaml_outline(lf_text)
     return None
 
 
@@ -2088,16 +2173,47 @@ def _read_mapreduce(files_data: list[tuple[str, str]], instruction: str) -> str:
 # ---------------------------------------------------------------------------
 # local_outline
 # ---------------------------------------------------------------------------
-@mcp.tool()
-def local_outline(files: list[str]) -> str:
-    """Return a compact API skeleton (package, types, annotations, fields, method
-    signatures; no bodies) for .java/.py files. DETERMINISTIC, no model call.
-    Use instead of local_read/Read when you need an interface or shape, not
-    implementations: a few hundred tokens instead of the whole file.
+_METRICS_FILE = Path(__file__).resolve().parent / "local-mcp-metrics.jsonl"
+_FAIL_MARKERS = ("REJECTED", "Model call failed", "could not be applied", "not reachable",
+                 "Error:", "too large")
 
-    Args:
-        files: absolute paths to outline.
-    """
+
+def _metered(fn):
+    """Append one JSON line per tool call (no file contents): tool, seconds, ok,
+    file count and the characters of parameters and result, which is what the
+    Claude side pays for (~4 chars/token). Set LOCAL_MCP_METRICS=0 to disable."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        t0 = time.perf_counter()
+        res = fn(*args, **kwargs)
+        if os.environ.get("LOCAL_MCP_METRICS", "1") != "0":
+            try:
+                params = list(args) + list(kwargs.values())
+                files = next((a for a in params if isinstance(a, list)), [])
+                text = res if isinstance(res, str) else str(res)
+                rec = {"ts": round(time.time(), 1), "tool": fn.__name__, "model": MODEL,
+                       "secs": round(time.perf_counter() - t0, 2),
+                       "ok": not any(m in text[:400] for m in _FAIL_MARKERS),
+                       "files": len(files),
+                       "param_chars": sum(len(a) if isinstance(a, str) else sum(len(x) for x in a if isinstance(x, str))
+                                          for a in params if isinstance(a, (str, list))),
+                       "result_chars": len(text)}
+                with _METRICS_FILE.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+            except Exception:  # noqa: BLE001  metrics must never break a tool call
+                _log.debug("metrics write failed", exc_info=True)
+        return res
+
+    return wrapper
+
+
+@mcp.tool()
+@_metered
+def local_outline(files: list[str]) -> str:
+    """Deterministic skeleton, no model call: signatures of .java/.py, functions of
+    .sh, headings of .md, key shape of .json/.yaml. Cheaper than reading the file. files: absolute paths."""
     sections: list[str] = []
     for raw_path in files:
         p = Path(raw_path)
@@ -2131,28 +2247,36 @@ def local_outline(files: list[str]) -> str:
 # ---------------------------------------------------------------------------
 # local_read
 # ---------------------------------------------------------------------------
-@mcp.tool()
-def local_read(files: list[str], instruction: str) -> str:
-    """Analyze files via the local model; returns analysis text, never modifies
-    files. Use for summaries, review, pattern-finding. Output enters Claude's
-    context and is capped, so ask a focused question; a broad instruction yields
-    a broad, token-costly answer. ONE question per call (a list plus a second
-    question gets cut off). NOT for verbatim retrieval (use the built-in Read).
-    Call sequentially (single GPU).
+# Answer budget of one local_read call (D17): what Claude pays for is the
+# answer, so it is short by default; a broad question gets a cut note.
+READ_ANSWER_TOKENS = 360
+# Identifier-like tokens in an answer: snake_case, camelCase/PascalCase with an
+# inner capital, or a call "name(". Prose rarely has these, code answers do.
+_IDENT_RE = re.compile(r"\b(?:[A-Za-z]+(?:_[A-Za-z0-9]+)+|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[A-Za-z_]\w*(?=\())")
 
-    Args:
-        files: absolute paths to analyze.
-        instruction: the analysis task (any language).
-    """
+
+def _ungrounded_identifiers(answer: str, files_data: list[tuple[str, str]]) -> list[str]:
+    """Identifier-like names in the answer that appear in none of the input
+    files or in the instruction: a small model that invents a function name is
+    caught here, without trusting the model to cite anything."""
+    corpus = "\n".join(lf for _, lf in files_data)
+    seen: dict[str, None] = {}
+    for m in _IDENT_RE.finditer(answer):
+        name = m.group(0)
+        if name not in corpus:
+            seen[name] = None
+    return list(seen)
+
+
+@mcp.tool()
+@_metered
+def local_read(files: list[str], instruction: str) -> str:
+    """Ask the local model ONE focused question about files; returns a short
+    answer, never modifies files. Not for verbatim text (use Read)."""
     instruction = _normalize_instruction(instruction)
 
     if _RETRIEVAL_RE.search(instruction):
-        return (
-            "Error: local_read cannot be used for verbatim file retrieval. "
-            "Use the built-in Read tool instead; it reads the file directly "
-            "into context without a local-model round-trip. "
-            "local_read is for analysis tasks (summarize, review, find patterns)."
-        )
+        return "Error: verbatim retrieval is not for local_read; use Read."
 
     files_data: list[tuple[str, str]] = []
     for raw_path in files:
@@ -2164,10 +2288,7 @@ def local_read(files: list[str], instruction: str) -> str:
         try:
             lf, _eol, _raw = _read_file(p)
         except UnicodeDecodeError:
-            return (
-                f"Error: {raw_path} is not UTF-8 text (binary or unknown "
-                "encoding); use the built-in Read tool for this file."
-            )
+            return f"Error: {raw_path} is not UTF-8 text; use Read."
         except OSError as e:
             return f"Error reading {raw_path}: {e}"
         files_data.append((raw_path, lf))
@@ -2184,7 +2305,11 @@ def local_read(files: list[str], instruction: str) -> str:
     single_limit = min(NUM_CTX - READ_NUM_PREDICT,
                        _READ_PASS_TOKENS + _PROMPT_OVERHEAD_TOKENS)
     if _check_input_size(user_msg, single_limit, f"{len(files)} file(s)") is not None:
-        return _read_mapreduce(files_data, instruction)
+        out = _read_mapreduce(files_data, instruction)
+        bad = [n for n in _ungrounded_identifiers(out, files_data) if n not in instruction]
+        if bad and not out.startswith(("Error", f"[{MODEL}]")):
+            return f"[{MODEL}] REJECTED: names not in the files ({', '.join(bad[:3])}); use Read."
+        return out
 
     try:
         raw = _call_model(
@@ -2192,7 +2317,7 @@ def local_read(files: list[str], instruction: str) -> str:
             [{"role": "user", "content": user_msg}],
             system=READ_SYSTEM,
             num_ctx=NUM_CTX,
-            num_predict=READ_NUM_PREDICT,
+            num_predict=min(READ_NUM_PREDICT, READ_ANSWER_TOKENS),
             temperature=READ_TEMPERATURE,
         )
     except (httpx.HTTPError, IndexError, KeyError, ValueError) as e:
@@ -2201,30 +2326,24 @@ def local_read(files: list[str], instruction: str) -> str:
     raw = _strip_think_tags(raw)
     if _looks_looped(raw):
         return _loop_error("local_read", raw)
-    return raw + _cut_note(READ_NUM_PREDICT) if cut else raw
+    bad = [n for n in _ungrounded_identifiers(raw, files_data) if n not in instruction]
+    if bad:
+        return f"[{MODEL}] REJECTED: names not in the files ({', '.join(bad[:3])}); use Read."
+    return raw + _cut_note(min(READ_NUM_PREDICT, READ_ANSWER_TOKENS)) if cut else raw
 
 
 # ---------------------------------------------------------------------------
 # local_edit
 # ---------------------------------------------------------------------------
 @mcp.tool()
+@_metered
 def local_edit(
     files: list[str], instruction: str, context_files: list[str] | None = None
 ) -> str:
-    """Edit existing files locally instead of the built-in Edit tool: file
-    contents never enter Claude's context. Validates each change server-side and
-    applies atomically. Call sequentially (single GPU).
-
-    Args:
-        files: absolute paths to edit in place (cannot create/delete/rename).
-        instruction: the change (any language). Name exact identifiers and
-            text, and list items instead of ranges. Include a removal
-            verb (delete/remove/strip/...) for a large size reduction, or the
-            shrink guard rejects.
-        context_files: optional absolute paths the model may READ for reference
-            (interfaces, callers, constants) but must NOT edit. Lets a cross-file
-            edit succeed without those files entering Claude's context.
-    """
+    """Edit existing files via the local model; contents never enter your context.
+    Name exact identifiers and text. Include a removal verb (delete/remove) for
+    large reductions. files: absolute paths, edited in place. context_files:
+    read-only references."""
     # 0. Normalize instruction to English (no-op if already English)
     instruction = _normalize_instruction(instruction)
 
@@ -2291,7 +2410,7 @@ def local_edit(
     edit_num_predict = max(256, (NUM_CTX - _PROMPT_OVERHEAD_TOKENS) - estimated_input)
 
     # 3a. Larger files: search/replace pairs instead of whole files (TensorFold).
-    if PROVIDER == "tensorfold" and editable_output_tokens > EDIT_SR_MIN_TOKENS:
+    if PROVIDER == "tensorfold":  # always search/replace: never regenerate a whole file (D13)
         sr_system = EDIT_SR_SYSTEM + (f"\n{JAVA_RULES}" if _edit_system_for(files) != EDIT_SYSTEM else "")
         sr_changes, err = _call_sr_edit(
             user_msg, {p: originals[p][0] for p in files},
@@ -2425,23 +2544,13 @@ def local_edit(
 # local_write
 # ---------------------------------------------------------------------------
 @mcp.tool()
+@_metered
 def local_write(
     path: str, instruction: str, context_files: list[str] | None = None
 ) -> str:
-    """Create a NEW file locally instead of the built-in Write tool. Worth it
-    only when the instruction is much shorter than the output (stubs,
-    boilerplate, scaffolds). Refuses to overwrite (use local_edit). Call
-    sequentially (single GPU).
-
-    Args:
-        path: absolute path to create.
-        instruction: concise spec (any language). Name exact identifiers and
-            text, and list items instead of ranges ("big1/, big2/", not
-            "big1-big4").
-        context_files: optional absolute paths the model may READ for reference
-            (an interface to implement, a sibling to match) but must NOT write,
-            without those files entering Claude's context.
-    """
+    """Create a NEW file via the local model (stubs, boilerplate, scaffolds); never
+    overwrites (use local_edit). path: absolute. instruction: concise spec naming
+    exact identifiers. context_files: read-only references."""
     target = Path(path)
     if target.exists():
         return f"Error: path already exists (use local_edit instead): {path}"
@@ -2520,41 +2629,6 @@ def local_write(
 
     line_count = content.count("\n") + (0 if content.endswith("\n") else 1)
     return f"Created {path} ({line_count} lines)"
-
-
-# ---------------------------------------------------------------------------
-# local_snippet
-# ---------------------------------------------------------------------------
-@mcp.tool()
-def local_snippet(prompt: str) -> str:
-    """Fallback for short text with no file destination (regex, SQL, a single
-    expression). Not for multi-command shell pipelines: the model loops.
-    Output enters Claude's context, so prefer local_edit/local_write when the
-    result lands in a file. Call sequentially (single GPU).
-
-    Args:
-        prompt: the task (any language).
-    """
-    prompt = _normalize_instruction(prompt)
-    snippet_system = (
-        "Terse code/snippet generator. Output ONLY the bare artifact (the code, "
-        "regex, query, or text) and nothing else: no prose, no explanation, no "
-        "examples, no summary, no surrounding markdown fences or backticks."
-    )
-    full_prompt = _maybe_no_think(prompt)
-    try:
-        raw = _call_model(
-            MODEL,
-            [{"role": "user", "content": full_prompt}],
-            system=snippet_system,
-            num_ctx=NUM_CTX,
-            num_predict=SNIPPET_NUM_PREDICT,
-            temperature=READ_TEMPERATURE,
-        )
-    except httpx.HTTPError as e:
-        return f"[{MODEL}] Model call failed: {e}"
-    raw = _strip_think_tags(raw)
-    return _loop_error("local_snippet", raw) if _looks_looped(raw) else raw
 
 
 if __name__ == "__main__":

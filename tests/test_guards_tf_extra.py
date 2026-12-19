@@ -71,11 +71,6 @@ def test_loop_detector():
     assert not s._looks_looped("short answer")
 
 
-def test_snippet_loop_returns_error(monkeypatch):
-    monkeypatch.setattr(s, "_call_model", lambda *a, **k: "Get-ChildItem | Compress-Archive -DestinationPath x.zip; " * 50)
-    assert "stuck repeating" in s.local_snippet("zip it")
-
-
 def test_token_count_uses_tensorfold_tokenizer(monkeypatch):
     monkeypatch.setattr(s, "PROVIDER", "tensorfold")
     monkeypatch.setattr(s, "_tf_post", lambda url, json=None, timeout=None: _Resp({"count": 7}))

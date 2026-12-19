@@ -255,3 +255,93 @@ def test_tensorfold_clean_keeps_delimiter_text_inside_a_body():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_rename_leftovers_with_language_qualifier():
+    inst = "Rename the shell function hr to heading: update its definition and every call."
+    assert s._rename_leftovers(inst, {"/x/a.sh": 'heading() { :; }\nhr "x"\n'}).endswith('hr "x"')
+    assert s._rename_leftovers(inst, {"/x/a.sh": 'heading() { :; }\nheading "x"\n'}) == ""
+
+
+def test_sr_parser_ignores_stray_file_closer_in_search():
+    raw = ('«edit path="/x/a.py"»\n<<<<<<< SEARCH\nlast line\n«/file»\n=======\n'
+           'last line\nnew line\n>>>>>>> REPLACE\n«/edit»')
+    assert s._parse_sr_blocks(raw) == [("/x/a.py", "last line", "last line\nnew line")]
+
+
+def test_backend_down_memory_fails_fast(monkeypatch):
+    import httpx
+
+    calls = []
+
+    class Boom:
+        def post(self, *a, **k):
+            calls.append(1)
+            raise httpx.RemoteProtocolError("Server disconnected")
+
+    monkeypatch.setattr(s, "_TF_CLIENT", Boom())
+    monkeypatch.setattr(s, "_TF_DOWN_UNTIL", 0.0)
+    try:
+        for _ in range(3):
+            try:
+                s._tf_post("http://x/v1/completions", json={})
+            except httpx.ConnectError:
+                pass
+            else:
+                raise AssertionError("expected ConnectError")
+        assert len(calls) == 1          # only the first call reached the network
+        monkeypatch.setattr(s, "_TF_DOWN_UNTIL", 0.0)   # window over: asked again
+        try:
+            s._tf_post("http://x", json={})
+        except httpx.ConnectError:
+            pass
+        assert len(calls) == 2
+    finally:
+        monkeypatch.setattr(s, "_TF_DOWN_UNTIL", 0.0)
+
+
+def test_metered_writes_one_line_without_contents(tmp_path, monkeypatch):
+    import json as _json
+
+    monkeypatch.setattr(s, "_METRICS_FILE", tmp_path / "m.jsonl")
+
+    @s._metered
+    def local_fake(files, instruction):
+        return "REJECTED; guard-rail failures: secret-body"
+
+    local_fake(["/a/b.py"], "do the thing")
+    rec = _json.loads((tmp_path / "m.jsonl").read_text())
+    assert rec["tool"] == "local_fake" and rec["ok"] is False and rec["files"] == 1
+    assert rec["param_chars"] == len("/a/b.py") + len("do the thing")
+    assert "secret-body" not in (tmp_path / "m.jsonl").read_text()
+
+
+def test_outline_shell_markdown_json_yaml():
+    sh = "#!/bin/bash\n# tool\nhr() { :; }\nfunction run { :; }\necho x\n"
+    assert s._shell_outline(sh) == "# tool\nL3 hr()\nL4 run()"
+    md = "# T\n```\n# not heading\n```\n## S\n"
+    assert s._markdown_outline(md) == "L1 # T\nL5 ## S"
+    assert s._json_outline('{"a": 1, "b": [{"x": 2}]}') == "{a: int, b: array(1) of object(1 keys)}"
+    assert s._json_outline("{bad") is None
+    y = "name: x\nservices:\n  web:\n    img: a\n  db:\n    img: b\n"
+    assert s._yaml_outline(y) == "L1 name:\nL2 services:\n    L3 web\n    L5 db"
+
+
+def test_tool_schema_budget():
+    """The tool schemas are re-read on every turn: keep them under 600 tokens
+    Measured with the TensorFold tokenizer: 572 tokens for ~2140 chars (3.7
+    chars/token), so 2250 chars is the ~600-token ceiling."""
+    import asyncio
+    import json as _json
+
+    tools = asyncio.run(s.mcp.list_tools())
+    assert sorted(t.name for t in tools) == ["local_edit", "local_outline", "local_read", "local_write"]
+    blob = _json.dumps([{"name": t.name, "description": t.description, "inputSchema": t.inputSchema} for t in tools])
+    assert len(blob) <= 2250, len(blob)
+
+
+def test_read_ungrounded_identifiers():
+    fd = [("/a.py", "def check_parses():\n    return fooBar()\n")]
+    assert s._ungrounded_identifiers("check_parses, fooBar", fd) == []
+    assert s._ungrounded_identifiers("check_syntax, fooBar()", fd) == ["check_syntax"]
+    assert s._ungrounded_identifiers("The file has two functions.", fd) == []
