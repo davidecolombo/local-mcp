@@ -46,7 +46,7 @@ Restart Claude Code after step 2 or 3. After any change to `model-config.json`, 
 | `local_write(path, instruction, context_files=None)` | Create a new file from scratch. Saves tokens only when the instruction is much shorter than the output (stubs, boilerplate, scaffolds). |
 | `local_read(files, instruction)` | Read-only analysis: summarize, review, find patterns. Output flows back to Claude's context. Not for verbatim retrieval (use the built-in Read). Inputs larger than one context window are handled by map-reduce over the free local model instead of being refused. |
 
-All instruction strings are translated server-side when non-English, so you can write instructions in any language.
+Instructions are passed to the model as written (`translate` is off by default). Set `"translate": true` to have non-English instructions translated to English server-side first.
 
 `local_edit` and `local_write` accept an optional `context_files`: absolute paths the local model may **read** for reference (an interface being implemented, a caller's signature, a constants module) but may **not** modify. They are embedded in the prompt as read-only `«context»` blocks and are never added to the editable allowlist, so a cross-file edit can get the details right (exact method names, signatures) without those files entering Claude's context. If the model emits a change for a context file it is rejected like any other out-of-allowlist path. Context files count toward the input-size budget.
 
@@ -137,7 +137,7 @@ Copy a template to `model-config.json` to switch models.
 | `num_ctx` | `32768` | One context window for every Ollama call. Kept constant on purpose: changing it between calls reloads the model (~5 s) and defeats `keep_alive` (Ollama only). |
 | `read_num_predict` | `1024` | Max output tokens for `local_read` (caps what flows back to Claude). |
 | `translate_num_predict` | `512` | Max output tokens for the translation pre-pass. |
-| `translate` | `true` | Translate non-English instructions to English first. On Gemma 4 12B it changed no results (33/36 Italian tasks either way), cost 9% time and once altered a literal, so the TensorFold template sets `false`. |
+| `translate` | `false` | Translate non-English instructions to English first. On Gemma 4 12B it changed no results (33/36 Italian tasks either way), cost 9% time and once altered a literal, so it is off by default; turn it on for a model that follows non-English instructions poorly. |
 | `temperature` | `0` | Sampling for edit/write/translate; `0` keeps full-file regeneration deterministic. |
 | `read_temperature` | `0.2` | Sampling for `local_read`; a little fluency for prose. |
 | `repeat_penalty` | `1.0` | `1.0` disables the penalty (code legitimately repeats tokens). |

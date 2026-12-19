@@ -32,9 +32,10 @@ Notes:
   - Deletion and rename are intentionally NOT tools: they involve no file body,
     so they save no Claude tokens and would only add tool-schema overhead. Use
     the built-in tools or Bash for those.
-  - Non-English instructions are translated to English at the boundary by
-    _normalize_instruction(). All guard-rails and the system prompt are
-    English-only.
+  - Instructions are passed as written by default. With "translate": true,
+    non-English instructions are translated to English at the boundary by
+    _normalize_instruction(). The system prompt is English-only; the removal
+    guard also knows Italian words.
 
 Target OS: Windows 10. All file I/O is Windows-correct: CRLF preservation,
 case-insensitive path normalization, locked-file detection, atomic rename via
@@ -153,7 +154,8 @@ _CONFIG_DEFAULTS: dict = {
     # Measured on Gemma 4 12B (TensorFold, 36 tasks in Italian): same pass count
     # with and without it (33/36), 9% slower with it, and it once rewrote a
     # literal to insert (' carico -> 'carico). The guards read Italian too.
-    "translate": True,
+    # Off by default; set true for a model that follows non-English poorly.
+    "translate": False,
     # Sampling. temperature 0 keeps full-file regeneration deterministic and
     # format-clean; read_temperature adds a little fluency for analysis output.
     # repeat_penalty 1.0 disables the penalty (code legitimately repeats tokens,
@@ -300,9 +302,9 @@ _IS_QWEN3: bool = "qwen3" in MODEL.lower()
 # does not contain a removal keyword.
 SHRINK_RATIO = 0.5
 
-# English only. Non-English instructions are translated to English at the
-# boundary by _normalize_instruction(), so this list never needs to grow
-# language-by-language.
+# English, plus Italian roots for untranslated instructions (translation is off
+# by default; with "translate": true, _normalize_instruction() turns other
+# languages into English first).
 REMOVAL_KEYWORDS = (
     "delete", "remove", "strip", "drop", "clear", "empty", "shrink",
     "erase", "purge", "discard",
