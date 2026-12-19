@@ -9,6 +9,7 @@ detection. No Ollama, no network, no mocking. Run either of:
     uv run tests/test_guards.py
     uv run --with pytest --with "mcp[cli]" --with httpx -m pytest tests/ -q
 """
+import os
 import sys
 from pathlib import Path
 
@@ -17,6 +18,8 @@ import pytest
 import server as s
 
 F = 'C:/proj/Foo.java'
+# a Maven source folder as a real absolute path on the running OS (C:\p\... on Windows, /p/... elsewhere)
+JAVA_ROOT = os.path.join(os.path.abspath(os.sep), "p", "src", "main", "java", "com", "ex")
 
 
 # --------------------------------------------------------------------------- #
@@ -155,8 +158,15 @@ def test_size_guard_under_and_over():
 # --------------------------------------------------------------------------- #
 # Path + I/O
 # --------------------------------------------------------------------------- #
+@pytest.mark.skipif(os.name != "nt", reason="Windows semantics: case-insensitive paths, both slashes")
 def test_norm_path_case_and_slash_agnostic():
     assert s._norm_path("C:/A/B/Foo.PY") == s._norm_path("c:\\a\\b\\foo.py")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX semantics: case-sensitive paths")
+def test_norm_path_posix_resolves_dots_and_keeps_case():
+    assert s._norm_path("/a/b/../b/./Foo.py") == s._norm_path("/a/b/Foo.py")
+    assert s._norm_path("/a/b/Foo.py") != s._norm_path("/a/b/foo.py")
 
 
 def test_crlf_roundtrip_preserved(tmp_path):
@@ -211,16 +221,16 @@ def test_marker_word_fails():
 # Java guards (pure, corruption-relevant)
 # --------------------------------------------------------------------------- #
 def test_java_omission_placeholder_rejected():
-    root = r"C:\p\src\main\java\com\ex"
+    root = JAVA_ROOT
     new = "package com.ex;\npublic class Foo {\n// getters and setters\n}\n"
-    fails = s._check_java(new, "package com.ex;\npublic class Foo {}\n", root + r"\Foo.java", "add x")
+    fails = s._check_java(new, "package com.ex;\npublic class Foo {}\n", os.path.join(root, "Foo.java"), "add x")
     assert any("omission placeholder" in f for f in fails)
 
 
 def test_java_clean_edit_passes():
-    root = r"C:\p\src\main\java\com\ex"
+    root = JAVA_ROOT
     new = "package com.ex;\npublic class Foo {\n    int x;\n}\n"
-    assert s._check_java(new, "package com.ex;\npublic class Foo {}\n", root + r"\Foo.java", "add x") == []
+    assert s._check_java(new, "package com.ex;\npublic class Foo {}\n", os.path.join(root, "Foo.java"), "add x") == []
 
 
 # --------------------------------------------------------------------------- #

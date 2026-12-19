@@ -127,6 +127,10 @@ _CONFIG_DEFAULTS: dict = {
     # Keep num_ctx equal to the server's --context.
     "tensorfold_url": "http://127.0.0.1:8080/v1/chat/completions",
     "tensorfold_extra_body": {},
+    # Bearer token for a TensorFold server started with an API key (the AI Box
+    # appliance does). Empty = no Authorization header (local server without key).
+    # Keep it in model-config.json only: that file is git-ignored.
+    "tensorfold_api_key": "",
     # Ollama-specific
     "ollama_url": "http://localhost:11434/api/chat",
     # OpenRouter-specific (ignored when provider="ollama")
@@ -249,6 +253,7 @@ MODEL: str                 = _cfg["model"]
 OLLAMA_URL: str            = _cfg["ollama_url"]
 TENSORFOLD_URL: str        = _cfg["tensorfold_url"]
 TENSORFOLD_EXTRA_BODY: dict = _cfg["tensorfold_extra_body"]
+TENSORFOLD_API_KEY: str    = str(_cfg["tensorfold_api_key"] or "").strip()
 OPENROUTER_URL: str        = _cfg["openrouter_url"]
 OPENROUTER_REFERER: str    = _cfg["openrouter_referer"]
 OPENROUTER_TITLE: str      = _cfg["openrouter_title"]
@@ -668,7 +673,8 @@ def _tf_post(url: str, json: dict | None = None, timeout: float | None = None) -
         # asked again for _TF_DOWN_SECS (a crash restart takes about that long).
         raise httpx.ConnectError(f"backend marked down for {int(left)} more s (last connection failed)")
     if _TF_CLIENT is None:
-        _TF_CLIENT = httpx.Client()
+        headers = {"Authorization": f"Bearer {TENSORFOLD_API_KEY}"} if TENSORFOLD_API_KEY else None
+        _TF_CLIENT = httpx.Client(headers=headers)
     try:
         return _TF_CLIENT.post(url, json=json, timeout=timeout)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as e:

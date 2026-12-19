@@ -269,3 +269,29 @@ def test_prefilled_reply_without_closer_is_closed_only_when_complete(monkeypatch
         return s._call_tensorfold_impl("m", [{"role": "user", "content": "u"}], "sys", 64, 0, f'«file path="{F}"»\n')
     assert s._parse_file_blocks(run("x = 1\n \n", "stop")) == {F: "x = 1"}
     assert s._parse_file_blocks(run("x = 1\n", "length")) == {}
+
+
+def _headers_sent(monkeypatch, key):
+    """Make one _tf_post through a mock transport and return the request headers."""
+    import httpx
+    seen = {}
+
+    def handler(request):
+        seen.update(request.headers)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(s, "TENSORFOLD_API_KEY", key)
+    monkeypatch.setattr(s, "_TF_DOWN_UNTIL", 0.0)
+    monkeypatch.setattr(s, "_TF_CLIENT", None)
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    s._tf_post("http://x/v1/chat/completions", json={})
+    return seen
+
+
+def test_tf_post_sends_bearer_when_a_key_is_configured(monkeypatch):
+    assert _headers_sent(monkeypatch, "k-123")["authorization"] == "Bearer k-123"
+
+
+def test_tf_post_sends_no_authorization_without_a_key(monkeypatch):
+    assert "authorization" not in _headers_sent(monkeypatch, "")
